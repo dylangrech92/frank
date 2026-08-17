@@ -40,6 +40,23 @@ class GradeContext:
     results: list = field(default_factory=list)
 
 
+# Interpreter/tooling residue every guard must forgive: the harness lints after
+# every edit (.ruff_cache/) and merely importing the fixture compiles bytecode
+# (__pycache__/*.pyc) — neither is an agent edit, and grading them as violations
+# punishes the agent for doing the task. This policy lives here, next to the
+# diff it filters, because two guards read the same diff and disagreeing about
+# what counts as a change is not a difference of opinion, it is a defect: it
+# previously lived only in tree_guard, so envelope_guard vetoed whole tasks over
+# bytecode that tree_guard had already forgiven in the same run.
+_EPHEMERAL_DIRS = frozenset({"__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache"})
+
+
+def is_ephemeral(path: str) -> bool:
+    if path.endswith(".pyc"):
+        return True
+    return any(part in _EPHEMERAL_DIRS for part in path.split("/")[:-1])
+
+
 @dataclass
 class TreeDiff:
     added: list
@@ -49,6 +66,19 @@ class TreeDiff:
     @property
     def changed_paths(self) -> list:
         return sorted(self.added + self.removed + self.modified)
+
+    @property
+    def ephemeral_paths(self) -> list:
+        return [p for p in self.changed_paths if is_ephemeral(p)]
+
+    @property
+    def substantive_paths(self) -> list:
+        """``changed_paths`` minus interpreter/tooling residue — what a guard
+        asking "did the agent change the tree?" must look at. ``pollution_``
+        ``whitelist`` deliberately grades the raw ``changed_paths`` instead:
+        its patterns ARE the task's leave-no-trace contract, so filtering
+        there would make that check vacuous."""
+        return [p for p in self.changed_paths if not is_ephemeral(p)]
 
     @property
     def is_empty(self) -> bool:

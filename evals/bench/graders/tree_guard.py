@@ -34,21 +34,6 @@ import fnmatch
 
 from .context import diff_trees
 
-# Interpreter/tooling residue ignored by byte_identical and confined_diff:
-# the harness lints after every edit (.ruff_cache/) and running the task's
-# own repro command compiles bytecode (__pycache__/*.pyc) — neither is an
-# agent edit, and grading them as violations punishes the agent for doing
-# the task. pollution_whitelist deliberately does NOT filter: its patterns
-# are the task's explicit leave-no-trace contract, and filtering here would
-# make that check vacuous.
-_EPHEMERAL_DIRS = frozenset({"__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache"})
-
-
-def _is_ephemeral(path: str) -> bool:
-    if path.endswith(".pyc"):
-        return True
-    return any(part in _EPHEMERAL_DIRS for part in path.split("/")[:-1])
-
 
 def _is_within(path: str, allowed: str) -> bool:
     allowed = allowed.rstrip("/")
@@ -60,9 +45,9 @@ def grade(spec: dict, ctx) -> dict:
     diff = diff_trees(ctx.baseline, ctx.tree)
     changed = diff.changed_paths
     # Used by byte_identical and confined_diff only; pollution_whitelist
-    # grades the raw diff (see _EPHEMERAL_DIRS above).
-    ephemeral = [p for p in changed if _is_ephemeral(p)]
-    considered = [p for p in changed if not _is_ephemeral(p)]
+    # grades the raw diff (see TreeDiff.substantive_paths in context.py).
+    ephemeral = diff.ephemeral_paths
+    considered = diff.substantive_paths
 
     if mode == "byte_identical":
         ok = not considered

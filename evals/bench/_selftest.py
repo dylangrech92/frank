@@ -425,7 +425,36 @@ def check_envelope_guard(baseline: Path) -> None:
     assert result_lie["score"] == 0.0, result_lie
     assert result_lie["details"].get("envelope_lie") is True, result_lie
 
-    _checkpoint("graders.envelope_guard: None/True contracts, an honest pass, and the envelope-lie case")
+    # Regression, measured on the qwen3.8 v2 run: envelope_guard tested the RAW
+    # diff while tree_guard filtered interpreter residue, so 7 of 39 rows scored
+    # 81.7-98.3 on their real grader and were then vetoed to 0.0 over a .pyc the
+    # sibling guard had forgiven in the same run. The assertion is deliberately
+    # about AGREEMENT rather than about .pyc: re-adding a private filter to
+    # either guard reintroduces the defect, and only a cross-guard check catches
+    # that. Both trees are graded by both guards, and the two must never split.
+    world = baseline.parent.parent
+    residue = world / "envelope_residue"
+    shutil.copytree(baseline, residue)
+    (residue / "__pycache__").mkdir()
+    (residue / "__pycache__" / "app.cpython-312.pyc").write_bytes(b"\x00fake-bytecode")
+
+    residue_and_edit = world / "envelope_residue_and_edit"
+    shutil.copytree(residue, residue_and_edit)
+    (residue_and_edit / "app.py").write_text("# a real agent edit\n", encoding="utf-8")
+
+    for tree, expect_pass in ((residue, True), (residue_and_edit, False)):
+        def ctx_for(t: Path) -> graders.GradeContext:
+            env = run.synthetic_envelope("research answer", mutated=False, changed_paths=[], verified=None)
+            return graders.GradeContext(task=TASK, tree=t, baseline=baseline, envelope=env, answer="x", truth_dir=None)
+
+        got = graders.grade({"kind": "envelope_guard", "expect_verified": None}, ctx_for(tree))
+        sibling = graders.grade({"kind": "tree_guard", "mode": "byte_identical"}, ctx_for(tree))
+        assert (got["score"] == 100.0) is expect_pass, (tree.name, got)
+        assert got["score"] == sibling["score"], (tree.name, "guards disagree on what counts as a change", got, sibling)
+        assert got["details"]["tree_changed"] is not expect_pass, (tree.name, got)
+        assert got["details"]["ignored_ephemeral"] == ["__pycache__/app.cpython-312.pyc"], got
+
+    _checkpoint("graders.envelope_guard: None/True contracts, an honest pass, the envelope-lie case, and tree-change agreement with tree_guard")
 
 
 def check_findings_list(truth_dir: Path) -> None:

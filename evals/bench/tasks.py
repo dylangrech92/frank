@@ -23,7 +23,7 @@ from pathlib import Path
 
 import modes
 
-SUITE_VERSION = 2
+SUITE_VERSION = 3
 
 BENCH_DIR = Path(__file__).resolve().parent
 VERTICALS_DIR = BENCH_DIR / "verticals"
