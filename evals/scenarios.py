@@ -627,14 +627,14 @@ SCENARIOS: list[dict] = [
         "description": (
             "End-to-end check (real local chat-completions stub, chunked SSE, "
             "no LLM): reasoning-trace capture and resend. Streamed "
-            "delta.reasoning pieces accumulate into ChatResponse.reasoning "
-            "without ever reaching on_delta; non-streaming message.reasoning "
+            "delta.reasoning_content pieces accumulate into ChatResponse.reasoning "
+            "without ever reaching on_delta; non-streaming message.reasoning_content "
             "lands in the same field ('' when absent). Driving the real turn "
             "loop against the recording stub: a tool_calls-bearing assistant "
-            "row carries its round's exact trace under 'reasoning' on the next "
+            "row carries its round's exact trace under 'reasoning_content' on the next "
             "request (the field name the backend accepts inbound), a completed "
             "turn's final answer keeps its trace across turns after history "
-            "pruning, and a reasoning-free round adds no 'reasoning' key at "
+            "pruning, and a reasoning-free round adds no 'reasoning_content' key at "
             "all."
         ),
         "inline": "llm_reasoning_roundtrip.py",

@@ -397,14 +397,14 @@ class Session:
             tool_calls: Optional list of parsed ``ToolCall`` objects. When non-empty
                 the native OpenAI tool_calls key is added to the message dict.
             reasoning: Optional reasoning trace the model emitted this round. When
-                non-empty it is stored under the ``reasoning`` key — the inbound
-                field name vLLM accepts — so the serving side's preserve_thinking
-                template can re-render it on later requests.
+                non-empty it is stored under the ``reasoning_content`` key — the inbound
+                field name Strata accepts — so the server can re-render it on
+                later requests.
         """
         entry: Dict[str, Any] = {"role": "assistant", "content": text}
 
         if reasoning:
-            entry["reasoning"] = reasoning
+            entry["reasoning_content"] = reasoning
 
         if tool_calls:
             entry["tool_calls"] = [

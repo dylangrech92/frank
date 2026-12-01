@@ -1,7 +1,7 @@
 """OpenAI-compatible chat-completions client using only the Python standard library.
 
-Provides ``LLMClient`` which POSTs to any OpenAI-compatible endpoint (e.g. vLLM,
-Ollama with the openai suffix, LMStudio) and returns parsed ``ChatResponse`` objects.
+Provides ``LLMClient`` which POSTs to an OpenAI-compatible endpoint (Strata is the
+target server) and returns parsed ``ChatResponse`` objects.
 """
 
 from __future__ import annotations
@@ -151,8 +151,8 @@ class ChatResponse:
         completion_tokens: ``usage.completion_tokens`` from the response when
             the provider reports it; ``None`` when absent.
         reasoning: Concatenated reasoning trace deltas from the model (when the
-            provider emits them, e.g. vLLM 0.26+); empty string when the model
-            sent none.
+            provider emits them, in the ``reasoning_content`` field); empty string
+            when the model sent none.
     """
 
     text: str = ""
@@ -372,7 +372,7 @@ def _read_sse_response(
             except Exception:
                 pass
 
-        reasoning_piece = delta.get("reasoning")
+        reasoning_piece = delta.get("reasoning_content")
         if reasoning_piece:
             reasoning_parts.append(reasoning_piece)
 
@@ -532,7 +532,7 @@ class LLMClient:
 
     Raises:
         OverCapError: When the provider returns HTTP 400 with a body mentioning
-            *context_length_exceeded* or *maximum context length*.
+            *exceeds the context window* (Strata's wording).
         ResponseCeilingError: When a streaming response keeps trickling past the
             whole-call wall-clock ceiling (streaming path only; not retried).
         StreamStalledError: When the SSE stream died mid-drain and retrying
@@ -548,21 +548,18 @@ class LLMClient:
             "model": self.config.model,
             "messages": to_wire_messages(messages),
         }
-        # Sampling is server-authoritative (llama.cpp launch flags carry the
-        # Ornith coding preset); only override when explicitly configured.
+        # Sampling is server-authoritative (Strata applies the model card's
+        # sampling for requests that name none); only override when explicitly
+        # configured.
         if self.config.temperature is not None:
             body["temperature"] = self.config.temperature
 
         if want_stream:
             body["stream"] = True
-            # Most OpenAI-compatible servers (this project's default Ollama
-            # endpoint included) only emit the final usage-bearing chunk when
-            # explicitly asked via stream_options — otherwise SSE responses
-            # never carry usage at all, silently defeating F6 for the
-            # streaming path (verified live: identical request without this
-            # flag omits `usage` entirely; with it, a final chunk with empty
-            # `choices` and populated `usage` is sent, as already handled by
-            # ``_read_sse_response``).
+            # Strata sends usage only when asked: with include_usage it is a
+            # final chunk with empty ``choices`` and populated ``usage`` (as
+            # already handled by ``_read_sse_response``); without it SSE
+            # responses carry no usage, silently defeating F6.
             body["stream_options"] = {"include_usage": True}
 
         if self.config.max_tokens is not None:
@@ -595,10 +592,7 @@ class LLMClient:
             if resp.status_code >= 400:
                 body_text = resp.text
                 detail = f"HTTP {resp.status_code}: {body_text}"
-                if resp.status_code == 400 and (
-                    "context_length_exceeded" in body_text.lower()
-                    or "maximum context length" in body_text.lower()
-                ):
+                if resp.status_code == 400 and "exceeds the context window" in body_text.lower():
                     raise OverCapError(f"context too long: {detail}")
                 raise RuntimeError(detail)
 
@@ -660,5 +654,5 @@ class LLMClient:
                 tool_calls=tool_calls,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
-                reasoning=message.get("reasoning", "") or "",
+                reasoning=message.get("reasoning_content", "") or "",
             )

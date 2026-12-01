@@ -2,7 +2,7 @@
 
 The serving side renders each historical assistant turn as ``<think>trace
 </think>`` only when the request resends the trace on that message — under the
-field name ``reasoning`` (``reasoning_content`` is silently dropped inbound).
+field name ``reasoning_content`` (the only key the server reads inbound).
 So the client must capture the trace it streams each round and carry it on the
 assistant history row, or the model loses its own prior reasoning every turn.
 
@@ -10,10 +10,10 @@ Checks a–b prove the capture layer against a REAL local chat-completions
 server (HTTP/1.1 chunked SSE — close-delimited framing cannot model
 streaming):
 
-a. Streaming: ``delta.reasoning`` pieces accumulate into
+a. Streaming: ``delta.reasoning_content`` pieces accumulate into
    ``ChatResponse.reasoning`` in order, and ``on_delta`` receives ONLY content
    fragments — the trace must never leak into the user-visible sink.
-b. Non-streaming: ``message.reasoning`` lands in ``ChatResponse.reasoning``;
+b. Non-streaming: ``message.reasoning_content`` lands in ``ChatResponse.reasoning``;
    a reply without the field yields ``""``.
 
 Check c proves the resend through the REAL turn loop
@@ -21,10 +21,10 @@ Check c proves the resend through the REAL turn loop
 recording server; three user turns, four requests):
 
 c1. Mid-turn (in-flight): the tool_calls-bearing assistant row in the next
-    request carries that round's exact trace under ``"reasoning"``.
+    request carries that round's exact trace under ``"reasoning_content"``.
 c2. Across turns: the completed turn's final-answer row still carries its
     trace after history pruning strips ``tool_calls``.
-c3. A reasoning-free round adds NO ``"reasoning"`` key to its assistant row —
+c3. A reasoning-free round adds NO ``"reasoning_content"`` key to its assistant row —
     absence, not an empty string.
 
 Check d proves the token estimator counts a resent trace — it occupies real
@@ -107,7 +107,7 @@ class _RecordingHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         for piece in behavior.get("reasoning", []):
-            self._write_chunk(_sse({"choices": [{"delta": {"reasoning": piece}}]}))
+            self._write_chunk(_sse({"choices": [{"delta": {"reasoning_content": piece}}]}))
         for piece in behavior.get("content", []):
             self._write_chunk(_sse({"choices": [{"delta": {"content": piece}}]}))
         tool_call = behavior.get("tool_call")
@@ -146,7 +146,7 @@ class _RecordingHandler(http.server.BaseHTTPRequestHandler):
         message: dict = {"role": "assistant", "content": "".join(behavior.get("content", []))}
         trace = "".join(behavior.get("reasoning", []))
         if trace:
-            message["reasoning"] = trace
+            message["reasoning_content"] = trace
         tool_call = behavior.get("tool_call")
         if tool_call is not None:
             name, arguments_json = tool_call
@@ -226,7 +226,7 @@ def check_streaming_capture() -> list[str]:
 
 
 def check_nonstreaming_capture() -> list[str]:
-    """b. message.reasoning lands on the response; absence yields the empty string."""
+    """b. message.reasoning_content lands on the response; absence yields the empty string."""
     failures: list[str] = []
     script = [
         {"reasoning": ["Deliberation."], "content": ["Answer one."]},
@@ -301,10 +301,10 @@ def check_turn_loop_roundtrip() -> list[str]:
             f"request 2 should hold exactly one tool_calls assistant row, "
             f"found {len(calling_rows)}"
         )
-    elif calling_rows[0].get("reasoning") != _TRACE_ROUND1:
+    elif calling_rows[0].get("reasoning_content") != _TRACE_ROUND1:
         failures.append(
             f"in-flight tool_calls row lost its trace: "
-            f"{calling_rows[0].get('reasoning')!r}"
+            f"{calling_rows[0].get('reasoning_content')!r}"
         )
 
     # c2 — turn 1's final answer (request 3) keeps its trace after pruning.
@@ -316,10 +316,10 @@ def check_turn_loop_roundtrip() -> list[str]:
             f"request 3 should hold turn 1's final answer exactly once, "
             f"found {len(final_rows)}"
         )
-    elif final_rows[0].get("reasoning") != _TRACE_ROUND2:
+    elif final_rows[0].get("reasoning_content") != _TRACE_ROUND2:
         failures.append(
             f"completed-turn answer lost its trace across turns: "
-            f"{final_rows[0].get('reasoning')!r}"
+            f"{final_rows[0].get('reasoning_content')!r}"
         )
 
     # c3 — turn 2's reasoning-free answer (request 4) has no key at all.
@@ -331,10 +331,10 @@ def check_turn_loop_roundtrip() -> list[str]:
             f"request 4 should hold turn 2's answer exactly once, "
             f"found {len(plain_rows)}"
         )
-    elif "reasoning" in plain_rows[0]:
+    elif "reasoning_content" in plain_rows[0]:
         failures.append(
-            f"a reasoning-free round must add NO 'reasoning' key, "
-            f"found {plain_rows[0]['reasoning']!r}"
+            f"a reasoning-free round must add NO 'reasoning_content' key, "
+            f"found {plain_rows[0]['reasoning_content']!r}"
         )
     return failures
 
@@ -344,7 +344,7 @@ def check_estimator_counts_trace() -> list[str]:
     from compaction import estimate_tokens
 
     row = {"role": "assistant", "content": "Done."}
-    with_trace = estimate_tokens([{**row, "reasoning": "word " * 400}])
+    with_trace = estimate_tokens([{**row, "reasoning_content": "word " * 400}])
     without_trace = estimate_tokens([row])
     if with_trace <= without_trace:
         return [
