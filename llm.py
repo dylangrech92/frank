@@ -13,7 +13,17 @@ import time
 import requests
 from config import LLMConfig
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Dict, List
+
+# Names this client to the LLM server (Strata's dashboard shows it per request).
+# The version comes from pyproject.toml so it has a single source of truth.
+_version = re.search(
+    r'^version = "([^"]+)"', (Path(__file__).parent / "pyproject.toml").read_text(), re.M
+)
+if _version is None:
+    raise RuntimeError("pyproject.toml has no version line to build the User-Agent from")
+USER_AGENT = f"coding-agent/{_version.group(1)}"
 
 # One retry, ~1s backoff, on 5xx and connection-level errors (F5). Never
 # retried: 4xx responses, a wall-clock ceiling breach (ResponseCeilingError —
@@ -428,6 +438,7 @@ class LLMClient:
     def __init__(self, config: LLMConfig) -> None:
         self.config = config
         self._session = requests.Session()
+        self._session.headers["User-Agent"] = USER_AGENT
 
     def _request_with_retry(
         self,
