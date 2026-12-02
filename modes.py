@@ -75,7 +75,6 @@ Tools to use:
 - document_symbols for file outlines.
 - lint, find_dead_code, and get_diagnostics for read-only reports on style
   issues, unreachable code, and compiler/LSP diagnostics.
-- spawn_agents to fan out independent research questions concurrently.
 - web_search / web_read for external documentation.
 
 Constraints:
@@ -251,7 +250,6 @@ MODES: dict[str, Mode] = {
             "find_dead_code",
             "web_search",
             "web_read",
-            "spawn_agents",
         ),
     ),
     "code": Mode(
@@ -263,7 +261,6 @@ MODES: dict[str, Mode] = {
             "get_diagnostics",
             "lint",
             "find_dead_code",
-            "spawn_agents",
             "write_file",
             "edit_file",
             "create_folder",

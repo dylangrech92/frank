@@ -17,7 +17,6 @@
   },
   "test_runners": {},
   "compaction": {"reserve_ratio": 0.10, "reserve_min_tokens": 8000, "keep_recent_messages": 8},
-  "subagents": {"max_concurrent": 4, "timeout_s": 3600},
   "linters": {
     "python":     {"command": ["ruff", "check", "--output-format", "json"]},
     "javascript": {"command": ["eslint", "--format", "json"]},

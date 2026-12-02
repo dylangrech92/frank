@@ -26,8 +26,8 @@ if _version is None:
 USER_AGENT = f"coding-agent/{_version.group(1)}"
 
 # One retry, ~1s backoff, on 5xx and connection-level errors (F5). Never
-# retried: 4xx responses, a wall-clock ceiling breach (ResponseCeilingError —
-# the model is generating too long; a retry reproduces it), and anything past
+# retried: 4xx responses, a no-progress breach (ResponseIdleError — the stream
+# stayed open for _IDLE_CEILING_SECONDS producing nothing), and anything past
 # the point a 2xx stream has forwarded text to on_delta (replaying would
 # deliver part of the answer twice; that failure surfaces as
 # StreamStalledError so the caller — who owns the delivery contract — can
@@ -52,18 +52,23 @@ _RETRY_BACKOFF_SECONDS = 1.0
 #     ceiling is needed there. It must also cover the silent prompt-processing
 #     phase of a large local-model prompt, so it is set generously.
 #
-#   * whole-call wall clock (_WALL_CLOCK_CEILING_SECONDS) — the per-read-gap
-#     timeout does NOT bound the STREAMING path: an SSE stream that keeps
-#     trickling chunks resets the gap timer on every line, so a pathologically
-#     slow-but-alive generation can run for the model's whole context window
-#     before it ever ends. This ceiling is a hard deadline on the total elapsed
-#     time of one streaming attempt, anchored when that attempt's request is
-#     issued and checked once per SSE line; on breach the attempt is abandoned
-#     (ResponseCeilingError, never retried). It is a generous backstop, not a
-#     latency target — a legitimately slow local model must never trip it.
+#   * no-progress (_IDLE_CEILING_SECONDS) — the per-read-gap timeout does NOT
+#     bound the STREAMING path: any SSE line resets it, including keep-alive
+#     lines and empty deltas that carry no generated text. This ceiling is the
+#     longest a streaming attempt may go without PROGRESS — a chunk carrying
+#     answer text, reasoning, or a tool-call fragment — measured from the
+#     request and checked once per SSE line; on breach the attempt is abandoned
+#     (ResponseIdleError, never retried). Total time is deliberately unbounded:
+#     a reply that keeps generating may take as long as it needs.
 _CONNECT_TIMEOUT_SECONDS = 10.0
 _READ_TIMEOUT_SECONDS = 600.0
-_WALL_CLOCK_CEILING_SECONDS = 1800.0
+_IDLE_CEILING_SECONDS = 1800.0
+
+# Reasoning and tool-call fragments are not forwarded to ``on_delta``, so a long
+# think or a large tool call would write nothing to stderr — and a supervisor
+# that stops a silent agent (runtime/watchdog.py) would take it for stuck. While
+# such hidden progress continues, one notice line is printed at most this often.
+_GENERATION_NOTICE_SECONDS = 60.0
 
 
 # Message keys that are internal harness annotations, never part of the
@@ -102,14 +107,14 @@ class OverCapError(Exception):
     pass
 
 
-class ResponseCeilingError(Exception):
-    """Raised when a streaming response exceeds the whole-call wall-clock ceiling.
+class ResponseIdleError(Exception):
+    """Raised when a streaming response makes no progress for ``_IDLE_CEILING_SECONDS``.
 
-    The message reports how much work is being thrown away — elapsed seconds,
-    accumulated assistant-text characters, and the count of accumulated
-    tool-call fragments — so the caller can see the size of the abandoned
-    generation. Never retried: it is raised only after a 2xx stream has already
-    started forwarding deltas to ``on_delta`` (see LLMClient._request_with_retry).
+    The message reports how long the stream went without progress and how much
+    work is being thrown away — accumulated assistant-text characters and the
+    count of accumulated tool-call fragments. Never retried: it is raised while
+    draining a 2xx stream, past every retry point (see
+    LLMClient._request_with_retry).
     """
 
     pass
@@ -310,14 +315,16 @@ def _read_sse_response(
     an empty ``choices`` list — checking it before the empty-choices bail-out
     is what actually captures it (F6).
 
-    A whole-call wall-clock ceiling bounds the stream: *request_started* is the
-    ``time.monotonic()`` anchor from when this attempt's request was issued, and
-    once per line the total elapsed time is compared against
-    ``_WALL_CLOCK_CEILING_SECONDS`` (read once at entry, so an eval can
-    monkeypatch the module constant to a tiny value). On breach a
-    ``ResponseCeilingError`` is raised — this happens mid-stream, well after the
-    2xx that started it, so the retry loop in ``_request_with_retry`` can never
-    re-issue it.
+    A no-progress ceiling bounds the stream: progress is any chunk carrying
+    answer text, reasoning, or a tool-call fragment, and once per line the time
+    since the last progress (or since *request_started*, before the first) is
+    compared against ``_IDLE_CEILING_SECONDS``. On breach a
+    ``ResponseIdleError`` is raised — mid-stream, past the 2xx that started it,
+    so the retry loop in ``_request_with_retry`` can never re-issue it. While
+    progress continues that never reaches *on_delta* (reasoning, tool-call
+    fragments), a notice goes to stderr at most every
+    ``_GENERATION_NOTICE_SECONDS``. Both constants are read once at entry, so an
+    eval can monkeypatch them to tiny values.
 
     Args:
         resp: An iterable yielding raw bytes (or str) lines, one SSE line each
@@ -325,7 +332,7 @@ def _read_sse_response(
             from ``requests``).
         on_delta: Called with each non-empty ``delta.content`` fragment.
         request_started: ``time.monotonic()`` captured when this attempt's
-            request was issued; the wall-clock deadline is measured from it.
+            request was issued; the wait for the first progress counts from it.
 
     Returns:
         A ``ChatResponse`` identical in shape to the non-streaming parse, with
@@ -333,24 +340,31 @@ def _read_sse_response(
         carried a ``usage`` chunk.
 
     Raises:
-        ResponseCeilingError: When total elapsed time crosses
-            ``_WALL_CLOCK_CEILING_SECONDS`` while the stream is still trickling.
+        ResponseIdleError: When the stream stays open for
+            ``_IDLE_CEILING_SECONDS`` without progress.
     """
     text_parts: list[str] = []
     reasoning_parts: list[str] = []
     calls_by_index: dict[int, dict[str, Any]] = {}
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
-    ceiling = _WALL_CLOCK_CEILING_SECONDS
+    idle_limit = _IDLE_CEILING_SECONDS
+    notice_every = _GENERATION_NOTICE_SECONDS
+    last_progress = request_started
+    # When progress was last visible on stderr: a forwarded delta or a notice.
+    last_visible = request_started
+    hidden_chars = 0
 
     for raw_line in resp:
-        elapsed = time.monotonic() - request_started
-        if elapsed >= ceiling:
-            raise ResponseCeilingError(
-                f"streaming response exceeded the {ceiling:.0f}s whole-call "
-                f"wall-clock ceiling after {elapsed:.1f}s; abandoning "
-                f"{sum(len(p) for p in text_parts)} accumulated assistant-text "
-                f"character(s) and {len(calls_by_index)} tool-call fragment(s)"
+        now = time.monotonic()
+        idle = now - last_progress
+        if idle >= idle_limit:
+            raise ResponseIdleError(
+                f"streaming response made no progress for {idle:.1f}s "
+                f"(idle limit {idle_limit:g}s, {now - request_started:.1f}s since "
+                f"the request); abandoning {sum(len(p) for p in text_parts)} "
+                f"accumulated assistant-text character(s) and "
+                f"{len(calls_by_index)} tool-call fragment(s)"
             )
         raw_text = raw_line.decode("utf-8", errors="replace") if isinstance(raw_line, bytes) else raw_line
         line = raw_text.strip()
@@ -376,6 +390,7 @@ def _read_sse_response(
 
         piece = delta.get("content")
         if piece:
+            last_progress = last_visible = now
             text_parts.append(piece)
             try:
                 on_delta(piece)
@@ -384,9 +399,13 @@ def _read_sse_response(
 
         reasoning_piece = delta.get("reasoning_content")
         if reasoning_piece:
+            last_progress = now
+            hidden_chars += len(reasoning_piece)
             reasoning_parts.append(reasoning_piece)
 
         for frag in delta.get("tool_calls") or []:
+            last_progress = now
+            hidden_chars += len((frag.get("function") or {}).get("arguments") or "")
             idx = frag.get("index", 0)
             slot = calls_by_index.setdefault(
                 idx, {"id": None, "function": {"name": "", "arguments": ""}}
@@ -398,6 +417,14 @@ def _read_sse_response(
                 slot["function"]["name"] = func["name"]
             if func.get("arguments"):
                 slot["function"]["arguments"] += func["arguments"]
+
+        if last_progress == now and now - last_visible >= notice_every:
+            print(
+                f"llm: still generating ({now - request_started:.0f}s, "
+                f"{hidden_chars} reasoning/tool-call character(s) so far)",
+                file=sys.stderr,
+            )
+            last_visible = now
 
     tool_calls: List[ToolCall] = []
     for idx in sorted(calls_by_index):
@@ -454,7 +481,7 @@ class LLMClient:
         consumed, so a retry here never re-sends a request whose deltas were
         already forwarded to ``on_delta`` (that consumption happens later, in
         ``chat()``/``_read_sse_response``, outside this method). This is also
-        why a ``ResponseCeilingError`` never triggers a retry: it is raised
+        why a ``ResponseIdleError`` never triggers a retry: it is raised
         while ``_read_sse_response`` drains an already-returned 2xx stream, past
         every ``return`` in this loop. 4xx responses are never retried — only
         5xx and connection-level failures
@@ -472,9 +499,9 @@ class LLMClient:
             status code below 500 (the caller still checks for 4xx and raises
             the appropriate error contract), paired with the
             ``time.monotonic()`` anchor from when that returned attempt's POST
-            was issued, so the streaming path can measure its wall-clock ceiling
-            from the request that actually produced this response (each retry
-            attempt is anchored independently).
+            was issued, so the streaming path can measure the wait for its first
+            progress from the request that actually produced this response (each
+            retry attempt is anchored independently).
 
         Raises:
             RuntimeError: On a 5xx or connection-level failure that persists
@@ -544,8 +571,8 @@ class LLMClient:
     Raises:
         OverCapError: When the provider returns HTTP 400 with a body mentioning
             *exceeds the context window* (Strata's wording).
-        ResponseCeilingError: When a streaming response keeps trickling past the
-            whole-call wall-clock ceiling (streaming path only; not retried).
+        ResponseIdleError: When a streaming response makes no progress for
+            ``_IDLE_CEILING_SECONDS`` (streaming path only; not retried).
         StreamStalledError: When the SSE stream died mid-drain and retrying
             here is unsafe — either it stalled before the first token on both
             attempts, or text had already been forwarded to ``on_delta``. The

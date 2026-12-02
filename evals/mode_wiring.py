@@ -20,11 +20,8 @@ This script verifies the mode-gating harness end to end, with no mocks:
      plus ``mcp_server.py``'s five literal mode strings against ``MODES``.
      See ``check_drift_guard`` for why this is two separate, asymmetric
      assertions rather than one "every tool name in the prose" scan.
-  f. ``tools/spawn_agents.py`` launches each child with ``--mode`` set to
-     the PARENT's own active mode (the escalation-hole fix) — proven with a
-     real subprocess, not assumed.
-  g. Prints each mode's approximate schema token cost (informational only).
-  h. Every live (non-inline) scenario in ``evals/scenarios.py`` builds a
+  f. Prints each mode's approximate schema token cost (informational only).
+  g. Every live (non-inline) scenario in ``evals/scenarios.py`` builds a
      ``--mode <valid-mode>`` argv via ``evals/run.py``'s real
      ``build_live_cmd`` — the fix for the "run_live_scenario launched
      main.py with no --mode" gap. Checked for both the smoke-stub and the
@@ -398,85 +395,6 @@ def check_drift_guard() -> list[str]:
     return failures
 
 
-def check_spawn_agents_propagates_parent_mode() -> list[str]:
-    """f. spawn_agents launches each child with --mode set to the PARENT's own mode.
-
-    This is the escalation-hole fix in tools/spawn_agents.py: a read-only
-    'research' parent must not be able to spawn an edit-capable child. Proven
-    with a real subprocess, not assumed — we cannot intercept subprocess.run's
-    argv without mocking it (forbidden), so we activate 'research' (the most
-    restrictive mode) in this process, call the real _spawn_one() helper
-    exactly as SpawnAgents.run() calls it internally (same
-    registry.current_mode() read, same argv construction), and read back the
-    CHILD's own real 'mode: <name>' startup telemetry line
-    (main.py prints this right after its own activate_mode() succeeds) from
-    its actual, unmocked stderr.
-
-    The child is given an empty task over stdin, so main.py's own
-    "one-shot task is empty" fast-exit path fires immediately after printing
-    the mode line — no network-reachable LLM endpoint is needed and the
-    check stays fast and deterministic.
-    """
-    import json as json_mod
-    import tempfile
-    from pathlib import Path
-
-    failures: list[str] = []
-    saved_mode = None
-    try:
-        import tools.registry as registry
-        from tools.spawn_agents import _spawn_one
-
-        saved_mode = registry.current_mode()
-        registry.activate_mode("research")
-        mode = registry.current_mode()  # exactly what SpawnAgents.run() reads
-        # activate_mode() just set this in-process, so it cannot be None here
-        # — a real check (activate_mode silently failing would trip it), and
-        # it narrows str | None to str for _spawn_one's required str param
-        # rather than loosening that param to Optional on the production side.
-        assert mode is not None, "registry.current_mode() is None right after activate_mode('research')"
-
-        tmp = tempfile.mkdtemp(prefix="mode-wiring-spawn-")
-        config_path = os.path.join(tmp, "config.json")
-        with open(config_path, "w", encoding="utf-8") as f:
-            # Syntactically valid but never dialed: the child exits via the
-            # empty-task path before any LLM call is attempted.
-            json_mod.dump({"llm": {"base_url": "http://127.0.0.1:1/v1", "api_key": "x", "model": "x"}}, f)
-
-        main_py = Path(_REPO_ROOT) / "main.py"
-        outcome = _spawn_one(
-            main_py,
-            {"prompt": "", "cwd": tmp},
-            dict(os.environ, CODING_AGENT_DEPTH="1"),
-            15.0,
-            mode,
-        )
-
-        stderr = outcome.get("stderr") or ""
-        if f"mode: {mode}" not in stderr:
-            failures.append(
-                f"child stderr does not contain 'mode: {mode}' — the parent's active "
-                f"mode was not propagated into the child's --mode argv "
-                f"(exit_code={outcome.get('exit_code')!r} timed_out={outcome.get('timed_out')!r}). "
-                f"stderr: {stderr[:1000]!r}"
-            )
-        for other_mode in ("code", "qa", "performance_debug", "verify"):
-            if f"mode: {other_mode}" in stderr:
-                failures.append(f"child ran under mode {other_mode!r}, not the parent's {mode!r}")
-
-    except Exception as exc:
-        failures.append(f"Exception in check_spawn_agents_propagates_parent_mode: {type(exc).__name__}: {exc}")
-    finally:
-        if saved_mode is not None:
-            try:
-                import tools.registry as registry
-                registry.activate_mode(saved_mode)
-            except Exception:
-                pass
-
-    return failures
-
-
 def check_print_mode_token_costs() -> list[str]:
     """g. Print each mode's approximate schema token cost (informational only).
 
@@ -573,7 +491,6 @@ def main() -> int:
         ("per-mode-schemas-exact", check_per_mode_schemas_exact),
         ("dispatch-out-of-mode-blocked", check_dispatch_out_of_mode_blocked),
         ("drift-guard", check_drift_guard),
-        ("spawn-agents-propagates-parent-mode", check_spawn_agents_propagates_parent_mode),
         ("mode-token-costs", check_print_mode_token_costs),
         ("live-scenarios-declare-valid-mode", check_live_scenarios_declare_valid_mode),
     ]
@@ -593,7 +510,7 @@ def main() -> int:
 
     print(
         "PASS: mode-gating wiring is correct (argv gate, schemas, dispatch gate, "
-        "drift guard, spawn_agents propagation, live-scenario argv)"
+        "drift guard, live-scenario argv)"
     )
     return 0
 

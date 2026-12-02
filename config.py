@@ -35,7 +35,6 @@ class Config:
     compaction: dict = field(default_factory=dict)
     git: dict = field(default_factory=dict)
     linters: dict = field(default_factory=dict)
-    subagents: dict = field(default_factory=dict)
     browser: dict = field(default_factory=dict)
 
 
@@ -91,7 +90,7 @@ def load(path: str | Path = 'config.json') -> Config:
     # block must not degrade silently into "no vision configured".
     vision = _llm_from(data['vision'], 'vision') if 'vision' in data else None
 
-    future_blocks = ('language_servers', 'debug_adapters', 'test_runners', 'compaction', 'git', 'linters', 'subagents', 'browser')
+    future_blocks = ('language_servers', 'debug_adapters', 'test_runners', 'compaction', 'git', 'linters', 'browser')
     passthru: dict[str, dict] = {}
     for k in future_blocks:
         if k in data and isinstance(data[k], dict):

@@ -7,8 +7,8 @@ row per ``session_id``; each row is upserted in place.
 
 The file lives beside this module (the coding-agent install dir), NOT in the
 target project's cwd, because a single agent run operates on arbitrary projects
-and its usage should aggregate in one place. Parallel subagent runs share this
-one file, so the read-modify-write is guarded by an exclusive ``flock`` to keep
+and its usage should aggregate in one place. Concurrent agent processes share
+this one file, so the read-modify-write is guarded by an exclusive ``flock`` to keep
 concurrent processes from clobbering each other's rows.
 
 A file that exists but does not parse is never silently discarded: its bytes are
@@ -166,7 +166,7 @@ def upsert(
     """Upsert this session's row into ``stats.json`` (absolute cumulative values).
 
     The whole read-modify-write is performed under an exclusive ``flock`` on the
-    file so concurrent subagent processes serialize instead of losing rows.
+    file so concurrent agent processes serialize instead of losing rows.
 
     Returns without touching either file when ``DISABLE_ENV`` is set, so a test
     run leaves no trace in the ledger. The check lives here, at the single write
@@ -209,7 +209,7 @@ def upsert(
             # dashboard.html can load it via <script src> — which works on
             # file:// (unlike fetch, which browsers block from file:// origins
             # with a CORS error). Written inside this lock so concurrent
-            # subagent writes can't interleave the two files.
+            # writes from other agent processes can't interleave the two files.
             try:
                 js_path.write_text(
                     ("window.STATS_DATA = [\n" + body + "\n];\n")

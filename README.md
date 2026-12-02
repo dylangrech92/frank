@@ -144,7 +144,6 @@ Frank treats every IDE operation as an LLM-driveable tool. Every launch declares
 - **Browser** (Playwright, `verify` mode): `navigate`, `snapshot`, `click`, `fill`, `press`, `hover_element`, `select_option`, `scroll`, `wait_for`, `screenshot`, `console_logs`, `network_requests`, `http_request`, `handle_dialog`, `report`
 - **Web**: `web_search`, `web_read`
 - **Memory**: `remember`, `recall`, `forget`, `record`
-- **Subagents**: `spawn_agents` (fan out independent tasks)
 - **Search**: `find` (ripgrep), `find_files`, `list_files`
 - **Harness feedback**: `report_issue` (log a tool or harness failure for the maintainer)
 
@@ -158,7 +157,9 @@ Frank treats every IDE operation as an LLM-driveable tool. Every launch declares
 
 MCP clients impose a request timeout on tool calls (the MCP SDK defaults to 60 seconds; some hosts like opencode default to 30). Since Frank spawns a subprocess that makes its own LLM calls, a complex task can easily take minutes.
 
-Frank's MCP server sends **progress heartbeats** every 10 seconds while the subprocess runs. Clients that set `resetTimeoutOnProgress` (opencode does this by default) will reset their timeout clock on each heartbeat, giving the agent up to the full subprocess timeout (30 minutes by default) to complete.
+Frank's MCP server sends **progress heartbeats** every 10 seconds while the subprocess runs. Clients that set `resetTimeoutOnProgress` (opencode does this by default) will reset their timeout clock on each heartbeat, so a run can take as long as it needs.
+
+The server has no total time limit. It stops the agent only when it goes quiet: 30 minutes with no stderr output (tool calls, context sizes, streamed text, or a "still generating" notice while a long reply is produced). The agent is then killed together with the language servers it started.
 
 **Host compatibility:**
 
@@ -167,7 +168,7 @@ Frank's MCP server sends **progress heartbeats** every 10 seconds while the subp
 | **opencode** | Yes | Sets `resetTimeoutOnProgress: true` in its MCP client |
 | **Claude Desktop / Claude Code** | Likely not | Uses the MCP SDK default (`resetTimeoutOnProgress: false`). Known to timeout on long-running tools. |
 
-If your host doesn't reset on progress, the workaround is to use the CLI directly (`uv run python main.py --mode code -p - --json`) which has no timeout, or keep MCP tool calls small enough to finish within the host's window.
+If your host doesn't reset on progress, the workaround is to use the CLI directly (`uv run python main.py --mode code -p - --json`), which has no time limit of its own (a single LLM reply is still abandoned after 30 minutes without progress), or keep MCP tool calls small enough to finish within the host's window.
 
 ---
 

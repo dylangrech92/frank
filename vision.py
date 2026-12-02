@@ -43,7 +43,7 @@ def vision_client() -> LLMClient | None:
     Rebuilt from this process's config rather than threaded down from main.py —
     the same construction ``memory/explorer._default_client`` already does, off
     the same ``CODING_AGENT_CONFIG`` env var main.py exports. That keeps every
-    entry point (REPL, one-shot, MCP-spawned child, subagent) on one code path
+    entry point (REPL, one-shot, MCP-spawned child) on one code path
     instead of only whichever ones remembered to pass the client along, at the
     cost of one small JSON read per call — a rounding error next to the
     provider call it precedes.

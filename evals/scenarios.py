@@ -451,19 +451,36 @@ SCENARIOS: list[dict] = [
         "inline": "consolidation_ops.py",
     },
     {
-        "name": "llm_wall_clock",
+        "name": "llm_idle_ceiling",
         "description": (
             "Dispatch-level check (no LLM, no network): the streaming path's "
-            "whole-call wall-clock ceiling. Driving _read_sse_response directly, "
-            "a source that trickles SSE lines forever under a tiny ceiling raises "
-            "the distinct ResponseCeilingError within ceiling + 1s and its message "
-            "reports the discarded work (elapsed seconds + accumulated content); a "
-            "normal stream (usage chunk + [DONE]) still parses unchanged (text "
-            "joined, tool-call fragments merged, tokens captured); and driving "
-            "chat() end-to-end, a breach raises after exactly one request issue — "
-            "it never retries."
+            "no-progress ceiling. Driving _read_sse_response directly, a source "
+            "that sends only keep-alives and empty deltas raises ResponseIdleError "
+            "within the idle limit + 1s and its message reports the idle time and "
+            "the discarded work; a stream producing answer text for 4x the limit "
+            "completes; reasoning and tool-call fragments also count as progress "
+            "and a 'still generating' notice reaches stderr while they stream; a "
+            "normal stream (usage chunk + [DONE]) still parses unchanged; and "
+            "driving chat() end-to-end, a breach raises after exactly one request "
+            "issue — it never retries."
         ),
-        "inline": "llm_wall_clock.py",
+        "inline": "llm_idle_ceiling.py",
+    },
+    {
+        "name": "agent_watchdog",
+        "description": (
+            "Process-level check (real child processes, no LLM): the agent "
+            "supervisor shared by the MCP server and the benchmark runner stops "
+            "a run only after the idle limit passes with no stderr output. A "
+            "child writing newline-free stderr for 4x the limit finishes; a "
+            "silent child is stopped and the grandchild it started dies with "
+            "its process group; stdout-only output does not count as activity; "
+            "a 256 KB stdin prompt arrives whole; the optional hard cap still "
+            "stops a busy child; and the MCP runner turns an idle stop into an "
+            "error naming the cause, returns the envelope on a normal exit, and "
+            "kills the agent when the call is cancelled."
+        ),
+        "inline": "agent_watchdog.py",
     },
     {
         "name": "llm_stream_stall",
@@ -540,9 +557,8 @@ SCENARIOS: list[dict] = [
             "recommendations are a subset of its declared tools while its "
             "explicitly forbidden tools (e.g. code mode's run_tests) are "
             "absent from that mode's tools, and mcp_server.py's four literal "
-            "mode strings are valid modes.MODES keys; spawn_agents propagates "
-            "the PARENT's own active mode to each child's --mode argv (a real "
-            "subprocess, not assumed); every live scenario's constructed argv "
+            "mode strings are valid modes.MODES keys; every live scenario's "
+            "constructed argv "
             "carries a valid --mode; and each mode's schema token cost is "
             "reported."
         ),

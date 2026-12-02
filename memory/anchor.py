@@ -31,7 +31,7 @@ def _sha256_file(path: str) -> str | None:
 def _short_head(cwd: str | None) -> str | None:
     """Best-effort ``git rev-parse --short HEAD``; None on any failure.
 
-    Never raises -- a subagent's temp dir, a non-repo project, or a missing
+    Never raises -- a temp dir, a non-repo project, or a missing
     ``git`` binary are all expected and simply yield no commit stamp.
     """
     try:

@@ -526,7 +526,7 @@ def check_perf_report(perf_truth_dir: Path) -> None:
 
 
 # =============================================================================
-# run.py: aggregation, calibration, envelope parsing, DNF, spawn detection
+# run.py: aggregation, calibration, envelope parsing, DNF
 # =============================================================================
 
 
@@ -667,37 +667,6 @@ def check_dnf_classification() -> None:
     _checkpoint("run._classify_dnf: hard timeout, unparseable envelope, status=error, and the healthy case")
 
 
-def check_spawn_agents_detection() -> None:
-    # Addendum coverage: a canned stderr transcript with, and without, a
-    # spawn_agents tool-call line -- the exact shape agent.py's telemetry
-    # print produces (ui.tool_call() is plain text without --pretty).
-    stderr_with = (
-        "config: /tmp/x/config.json\n"
-        "mode: code\n"
-        'Tool call: spawn_agents({"count": 2, "task": "fan out"})\n'
-        "Tool result: spawn_agents -> ok\n"
-    )
-    spawned, line = run.detect_spawn_agents(stderr_with)
-    assert spawned is True, (spawned, line)
-    assert line is not None and "spawn_agents(" in line, (spawned, line)
-
-    stderr_without = (
-        "config: /tmp/x/config.json\n"
-        "mode: code\n"
-        'Tool call: read_file({"path": "app.py"})\n'
-        'Tool call: write_file({"path": "app.py", "content": "..."})\n'
-    )
-    spawned2, line2 = run.detect_spawn_agents(stderr_without)
-    assert spawned2 is False and line2 is None, (spawned2, line2)
-
-    _checkpoint("run.detect_spawn_agents: matches a real spawn_agents tool-call line, absent otherwise")
-
-
-# =============================================================================
-# Main
-# =============================================================================
-
-
 def main() -> int:
     world = _build_temp_world()
     try:
@@ -731,7 +700,6 @@ def main() -> int:
         check_calibration_no_reference(world)
         check_parse_envelope()
         check_dnf_classification()
-        check_spawn_agents_detection()
     finally:
         shutil.rmtree(world, ignore_errors=True)
 

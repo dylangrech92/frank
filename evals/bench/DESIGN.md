@@ -100,18 +100,8 @@ Measurement hygiene:
 - Graders treat `.coding_agent/` as harness-owned state: the byte-identical
   tree check on research runs, the delivery pollution probes, and the
   no-collateral diff checks all exclude it.
-- **Token accounting counts the parent session only — verified 2026-08-04.**
-  `spawn_agents` children are separate `main.py` subprocesses with their own
-  sessions (`tools/spawn_agents.py:250` launches without `--json`; the file
-  never touches `usage` or `turn_report`), and `_build_envelope` reads only
-  the parent's `turn_report` — child tokens never reach the envelope.
-  Consequence: the runner records a `spawned` flag per rep (detected from the
-  parent's stderr telemetry naming a `spawn_agents` call), and `summary.md`
-  annotates token medians computed over any flagged rep as **parent-only,
-  under-counted**. Fixing the harness to aggregate child usage (sum into
-  `usage`, or a separate `usage.children` field) is a product decision left
-  to the owner — the benchmark documents the semantics it measures rather
-  than silently changing them.
+- **Token accounting is the whole run.** The agent is a single process with
+  no sub-agents, so the envelope's `usage` covers every LLM call the run made.
 - N=3 reps per task. Tokens/time aggregate as median; correctness is reported
   as min/median/max — correctness *variance* is itself capability signal.
 - Timeouts are per-task (default 30 min; delivery 90 min) plus a
@@ -464,8 +454,7 @@ inspection.
 
 ## Build order
 
-1. Runner + graders skeleton, `--calibrate` path, token-accounting probe for
-   `spawn_agents` fan-out.
+1. Runner + graders skeleton, `--calibrate` path.
 2. Fixtures + cards + reference solutions (each fixture authored with its
    card and references in the same pass; a fixture without a reference
    solution cannot be calibrated).

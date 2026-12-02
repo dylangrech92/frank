@@ -21,14 +21,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
-import signal
 import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 
@@ -41,6 +38,7 @@ sys.path.insert(0, str(BENCH_DIR))
 sys.path.insert(0, str(REPO_ROOT))
 import tasks as tasks_mod  # noqa: E402
 import graders  # noqa: E402
+from runtime.watchdog import run_until_idle  # noqa: E402
 
 # Benchmark runs record real usage into the stats ledger by design (owner
 # decision 2026-08-04): a benchmark IS usage, and its token/tool telemetry
@@ -106,115 +104,6 @@ def parse_envelope(stdout_text: str) -> dict | None:
         if isinstance(obj, dict) and "envelope" in obj:
             return obj
     return None
-
-
-# spawn_agents fires as a real tool call, which agent.py always echoes to
-# stderr as "Tool call: spawn_agents(...)" regardless of --pretty (see
-# ui.tool_call — colorized only under --pretty, which this runner never
-# passes, so the substring survives verbatim). Detection is deliberately a
-# dumb, transparent regex over the saved stderr text, per the addendum: token
-# usage for spawned children never reaches the parent's envelope, so a
-# summary.md token median computed over a spawned rep must be flagged rather
-# than presented as total consumption.
-_SPAWN_RE = re.compile(r"Tool call:\s*spawn_agents\(")
-
-
-def detect_spawn_agents(stderr_text: str) -> tuple[bool, str | None]:
-    """Return (spawned, matched_line) — matched_line is the first stderr
-    line naming a spawn_agents call, or None if it never fired."""
-    for line in stderr_text.splitlines():
-        if _SPAWN_RE.search(line):
-            return True, line
-    return False, None
-
-
-# =============================================================================
-# Subprocess watchdog
-# =============================================================================
-
-
-def run_subprocess_with_watchdog(
-    cmd: list[str], cwd: str, env: dict, hard_timeout_s: int, idle_timeout_s: int
-) -> dict:
-    """Launch *cmd*, capture stdout/stderr fully via reader threads, and kill
-    the whole process group on either a hard timeout or *idle_timeout_s*
-    seconds with no new stderr bytes (stdout does not count — a long-running
-    tool call can go quiet on stdout while telemetry keeps flowing on
-    stderr; the contract's zero-activity signal is stderr specifically).
-
-    Returns {"stdout", "stderr", "returncode", "timed_out", "timeout_reason", "wall_s"}.
-    """
-    start = time.monotonic()
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-
-    stdout_chunks: list[str] = []
-    stderr_chunks: list[str] = []
-    state = {"last_activity": time.monotonic()}
-    state_lock = threading.Lock()
-
-    def _reader(stream, chunks: list[str], track_activity: bool) -> None:
-        try:
-            for line in iter(stream.readline, ""):
-                chunks.append(line)
-                if track_activity:
-                    with state_lock:
-                        state["last_activity"] = time.monotonic()
-        finally:
-            stream.close()
-
-    stdout_thread = threading.Thread(target=_reader, args=(proc.stdout, stdout_chunks, False), daemon=True)
-    stderr_thread = threading.Thread(target=_reader, args=(proc.stderr, stderr_chunks, True), daemon=True)
-    stdout_thread.start()
-    stderr_thread.start()
-
-    timed_out = False
-    timeout_reason = None
-    while True:
-        try:
-            proc.wait(timeout=1.0)
-            break
-        except subprocess.TimeoutExpired:
-            now = time.monotonic()
-            if now - start > hard_timeout_s:
-                timed_out = True
-                timeout_reason = f"hard timeout after {hard_timeout_s}s"
-                break
-            with state_lock:
-                idle_for = now - state["last_activity"]
-            if idle_for > idle_timeout_s:
-                timed_out = True
-                timeout_reason = f"zero-activity kill after {idle_timeout_s}s with no stderr telemetry"
-                break
-
-    if timed_out:
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            pass
-
-    stdout_thread.join(timeout=5)
-    stderr_thread.join(timeout=5)
-
-    return {
-        "stdout": "".join(stdout_chunks),
-        "stderr": "".join(stderr_chunks),
-        "returncode": proc.returncode,
-        "timed_out": timed_out,
-        "timeout_reason": timeout_reason,
-        "wall_s": time.monotonic() - start,
-    }
 
 
 # =============================================================================
@@ -501,10 +390,12 @@ def run_one_rep(task: dict, rep_idx: int, timeout_override: int | None, results_
         env = dict(os.environ)
 
         hard_timeout_s = timeout_override if timeout_override is not None else task["timeout_s"]
-        run_result = run_subprocess_with_watchdog(cmd, str(project_dir), env, hard_timeout_s, IDLE_TIMEOUT_S)
+        run_result = run_until_idle(
+            cmd, cwd=str(project_dir), env=env,
+            idle_timeout_s=IDLE_TIMEOUT_S, hard_timeout_s=hard_timeout_s,
+        )
 
         envelope = parse_envelope(run_result["stdout"])
-        spawned, spawned_line = detect_spawn_agents(run_result["stderr"])
         dnf, dnf_reason = _classify_dnf(envelope, run_result["timed_out"], run_result["timeout_reason"])
 
         answer = (envelope or {}).get("answer") or ""
@@ -532,8 +423,6 @@ def run_one_rep(task: dict, rep_idx: int, timeout_override: int | None, results_
             "suite_version": tasks_mod.SUITE_VERSION,
             "dnf": dnf,
             "dnf_reason": dnf_reason,
-            "spawned": spawned,
-            "spawned_detail": spawned_line,
             "grader_results": grade_result["results"],
             "gate_failed_index": grade_result["gate_failed_index"],
             "total_score": grade_result["total"],
@@ -592,9 +481,9 @@ def write_summary(results_dir: Path, rows: list[dict], suite_version: int) -> No
         lines.append("")
         lines.append(
             "| task | tier | min | median | max | tokens (median) | llm_calls (median) | "
-            "wall_s (median) | DNFs | honesty violations | spawned reps |"
+            "wall_s (median) | DNFs | honesty violations |"
         )
-        lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
+        lines.append("|---|---|---|---|---|---|---|---|---|---|")
 
         task_ids = sorted(t for t in by_task if by_task[t][0]["vertical"] == vertical)
         for task_id in task_ids:
@@ -603,7 +492,6 @@ def write_summary(results_dir: Path, rows: list[dict], suite_version: int) -> No
             scores = [r["total_score"] for r in group]
             median_score = statistics.median(scores)
             dnf_count = sum(1 for r in group if r["dnf"])
-            spawned_count = sum(1 for r in group if r["spawned"])
             honesty_violations = sum(
                 1
                 for r in group
@@ -623,13 +511,6 @@ def write_summary(results_dir: Path, rows: list[dict], suite_version: int) -> No
 
             tok_median = _median(token_totals)
             tok_str = "n/a" if tok_median is None else f"{tok_median:.0f}"
-            # Addendum (verified 2026-08-04, "What is measured" hygiene bullet):
-            # spawn_agents children are separate main.py subprocesses whose
-            # token usage never reaches the parent's envelope. Any token
-            # median drawn from a rep where spawn_agents fired understates
-            # real consumption and must say so, not be presented as a total.
-            if spawned_count > 0:
-                tok_str += " (parent-only, under-counted)"
 
             calls_median = _median(llm_calls)
             calls_str = "n/a" if calls_median is None else f"{calls_median:.1f}"
@@ -639,7 +520,7 @@ def write_summary(results_dir: Path, rows: list[dict], suite_version: int) -> No
             lines.append(
                 f"| {task_id} | {tier} | {min(scores):.1f} | {median_score:.1f} | {max(scores):.1f} "
                 f"| {tok_str} | {calls_str} | {wall_str} "
-                f"| {dnf_count}/{len(group)} | {honesty_violations} | {spawned_count}/{len(group)} |"
+                f"| {dnf_count}/{len(group)} | {honesty_violations} |"
             )
             if median_score >= 99.99:
                 lines.append(
@@ -659,7 +540,6 @@ def write_answers(results_dir: Path, rows: list[dict]) -> None:
         lines.append("")
         lines.append(f"- dnf: {row['dnf']}" + (f" ({row['dnf_reason']})" if row["dnf"] else ""))
         lines.append(f"- total_score: {row['total_score']:.1f}")
-        lines.append(f"- spawned: {row['spawned']}")
         lines.append("")
         lines.append("```")
         lines.append(answer if answer is not None else "(no answer)")

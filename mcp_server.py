@@ -30,11 +30,13 @@ import asyncio
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP, Context
 
 import instance_lock
+from runtime.watchdog import run_until_idle
 
 # ---------------------------------------------------------------------------
 # Paths and defaults
@@ -43,7 +45,9 @@ import instance_lock
 AGENT_DIR = Path(__file__).resolve().parent
 MAIN_PY = AGENT_DIR / "main.py"
 
-DEFAULT_TIMEOUT_S = 1800
+# A run is stopped only after this long with no stderr output from the agent.
+# There is no total-time cap: a task may run for hours while it keeps working.
+IDLE_TIMEOUT_S = 1800
 
 _STDERR_TAIL_LINES = 20
 
@@ -67,15 +71,15 @@ async def _run_agent(
     mode: str,
     prompt: str,
     working_dir: str,
-    timeout_s: int = DEFAULT_TIMEOUT_S,
     ctx: Context | None = None,
 ) -> dict:
     """Invoke the coding agent as a subprocess and return the parsed JSON envelope.
 
-    Sends periodic progress notifications via *ctx* while the subprocess runs.
-    Clients that set ``resetTimeoutOnProgress`` (e.g. opencode) will reset their
-    request timeout on each notification, so the call can run for the full
-    ``timeout_s`` without the client giving up.
+    Sends a progress notification every ``_HEARTBEAT_INTERVAL_S`` while the
+    subprocess runs, so clients that set ``resetTimeoutOnProgress`` (e.g.
+    opencode) keep the call open for as long as the agent works. The agent is
+    stopped only after ``IDLE_TIMEOUT_S`` with no stderr output — never for
+    total time.
 
     Args:
         mode: One of ``"research"``, ``"code"``, ``"qa"``, ``"performance_debug"``,
@@ -83,19 +87,18 @@ async def _run_agent(
             mode's complete tool set and instructions inside the agent itself.
         prompt: The orchestrator's natural-language direction, sent as-is.
         working_dir: The target project root (becomes the agent's CWD).
-        timeout_s: Wall-clock timeout for the subprocess.
         ctx: Optional MCP context for progress notifications.
 
     Returns:
         The parsed JSON envelope dict from the agent's ``--json`` output.
 
     Raises:
-        RuntimeError: If the subprocess times out, fails to start, or produces
+        RuntimeError: If the subprocess goes idle, fails to start, or produces
             unparseable output.
     """
     lock_fd = instance_lock.acquire()
     try:
-        return await _run_agent_locked(mode, prompt, working_dir, timeout_s, ctx, lock_fd)
+        return await _run_agent_locked(mode, prompt, working_dir, ctx, lock_fd)
     finally:
         os.close(lock_fd)
 
@@ -104,7 +107,6 @@ async def _run_agent_locked(
     mode: str,
     prompt: str,
     working_dir: str,
-    timeout_s: int,
     ctx: Context | None,
     lock_fd: int,
 ) -> dict:
@@ -113,59 +115,55 @@ async def _run_agent_locked(
     if not working_path.is_dir():
         raise RuntimeError(f"working_dir does not exist or is not a directory: {working_path}")
 
-    task = prompt.strip()
-
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            sys.executable, str(MAIN_PY), "-p", "-", "--json", "--mode", mode,
-            cwd=str(working_path),
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env={**os.environ, instance_lock.ENV_FD: str(lock_fd)},
-            pass_fds=(lock_fd,),
-        )
-    except OSError as exc:
-        raise RuntimeError(f"failed to start coding agent subprocess: {exc}") from exc
-
     async def _heartbeat() -> None:
         elapsed = 0
         while True:
             await asyncio.sleep(_HEARTBEAT_INTERVAL_S)
             elapsed += _HEARTBEAT_INTERVAL_S
             if ctx is not None:
-                await ctx.report_progress(
-                    elapsed, timeout_s,
-                    f"agent running ({elapsed}s elapsed)",
-                )
+                await ctx.report_progress(elapsed, None, f"agent running ({elapsed}s elapsed)")
 
     heartbeat = asyncio.create_task(_heartbeat())
+    # A cancelled call must not leave the agent running (and holding the
+    # instance lock): the supervising thread outlives the await, so signal it.
+    stop = threading.Event()
     try:
-        stdout_bytes, stderr_bytes = await asyncio.wait_for(
-            proc.communicate(input=task.encode("utf-8")),
-            timeout=timeout_s,
+        run = await asyncio.to_thread(
+            run_until_idle,
+            [sys.executable, str(MAIN_PY), "-p", "-", "--json", "--mode", mode],
+            cwd=str(working_path),
+            env={**os.environ, instance_lock.ENV_FD: str(lock_fd)},
+            idle_timeout_s=IDLE_TIMEOUT_S,
+            stdin_text=prompt.strip(),
+            pass_fds=(lock_fd,),
+            stop=stop,
         )
-    except asyncio.TimeoutError:
-        proc.kill()
-        await proc.wait()
-        raise RuntimeError(f"coding agent timed out after {timeout_s}s")
+    except OSError as exc:
+        raise RuntimeError(f"failed to start coding agent subprocess: {exc}") from exc
     finally:
+        stop.set()
         heartbeat.cancel()
         try:
             await heartbeat
         except asyncio.CancelledError:
             pass
 
-    stdout_text = stdout_bytes.decode("utf-8", errors="replace")
-    stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+    stdout_text = run["stdout"]
+    stderr_text = run["stderr"]
 
-    if proc.returncode != 0:
+    if run["timed_out"]:
+        raise RuntimeError(
+            f"coding agent stopped: {run['timeout_reason']}.\n"
+            f"stderr (tail):\n{_stderr_tail(stderr_text)}"
+        )
+
+    if run["returncode"] != 0:
         # A nonzero exit usually still carries the real failure reason in the
         # stdout JSON envelope (main.py exits 1 on a status=error envelope) —
         # include its head so the caller sees the cause, not just telemetry.
         tail = _stderr_tail(stderr_text)
         raise RuntimeError(
-            f"coding agent exited with code {proc.returncode}.\n"
+            f"coding agent exited with code {run['returncode']}.\n"
             f"stdout (first 500 chars): {stdout_text[:500]}\n"
             f"stderr (tail):\n{tail}"
         )

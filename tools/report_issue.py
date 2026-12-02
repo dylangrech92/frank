@@ -9,8 +9,8 @@ Entries are appended to ``issues.md`` beside this package (the coding-agent
 install dir), NOT in the target project's cwd, because a single agent run
 operates on arbitrary projects and a harness defect is a property of the
 harness, not of whichever codebase it happened to be pointed at -- the same
-reasoning ``stats.py`` gives for ``stats.json``. Parallel subagent runs share
-this one file, so the append is guarded by an exclusive ``flock``.
+reasoning ``stats.py`` gives for ``stats.json``. Concurrent agent processes
+share this one file, so the append is guarded by an exclusive ``flock``.
 """
 
 from __future__ import annotations
