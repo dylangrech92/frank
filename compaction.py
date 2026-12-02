@@ -1,17 +1,21 @@
-"""Token estimation and cap computation for reactive context compaction.
+"""Context compaction: the token estimate, the cap, and the fold itself.
 
-Pure helpers with no side effects: an estimator that mirrors what the provider
-will actually count (assembled messages *and* tool schemas), and the single
-shared cap definition used by both the pre-flight overflow check and the
-compaction retry loop.
+``estimate_tokens`` mirrors what the provider will count (assembled messages
+*and* tool schemas); the oversize-result guard sizes tool results with it.
+``compute_cap`` is the one cap definition the compaction gate compares the
+provider's real prompt size against. ``fold`` is what runs when the gate
+fires: the in-flight turn's work becomes a hand-over the model writes for
+itself, and earlier turns become a running summary.
 """
 
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any, Dict, List
 
-from llm import OverCapError
+import session_context
+import ui
 from session import Session  # noqa: E402
 
 
@@ -19,8 +23,8 @@ from session import Session  # noqa: E402
 # the provider as a fixed tile budget, NOT by the length of its base64 payload:
 # a 200KB PNG is ~270k base64 characters, which chars/4 would score as ~67k
 # tokens against a real cost nearer 1-2k. Left unhandled, a single screenshot
-# would appear to blow the window and send the compaction ladder into a fold on
-# a context that was never over cap. This is a deliberate over-estimate of the
+# would appear to blow the window, and the oversize-result guard would refuse
+# tool results on a context that was never full. This is a deliberate over-estimate of the
 # real tile cost — over-counting a screenshot is safe, under-counting is not.
 _IMAGE_PART_TOKENS = 2000
 
@@ -119,50 +123,6 @@ def estimate_tokens(
         return max(1, len(text) // 4)
 
 
-def trigger_estimate(
-    session: "Session",
-    context: List[Dict[str, Any]],
-    tools: List[Dict[str, Any]] | None = None,
-) -> int:
-    """Return the compaction-trigger signal for the assembled *context*.
-
-    ``prompt_tokens`` from the most recent provider response is a real
-    measurement of that request's prompt size. The context has grown since
-    (that response's own text plus whatever tool results followed it), so when
-    a real measurement is available the signal is composed as::
-
-        trigger = last_real_prompt_tokens + estimate_tokens(messages appended since)
-
-    rather than trusting the real number alone (stale) or re-estimating the
-    whole transcript (throws away the real measurement). ``session``'s
-    ``last_prompt_context_len`` marks where that measurement's context ended;
-    everything in *context* beyond it is new and only estimated.
-
-    Falls back to the plain estimate of the whole context when no real
-    measurement exists yet, or when the recorded baseline no longer fits
-    *context* (e.g. right after a compaction reshaped it — callers reset
-    ``last_prompt_tokens`` to None in that case).
-
-    Args:
-        session: The active Session carrying the usage state.
-        context: The just-assembled message list for the upcoming request.
-        tools: Tool schemas for the upcoming request (counted in the fallback
-            estimate; omitted from the delta estimate since the real
-            measurement already accounted for them).
-
-    Returns:
-        An integer token estimate to compare against the compaction cap.
-    """
-    if (
-        session.last_prompt_tokens is not None
-        and session.last_prompt_context_len <= len(context)
-    ):
-        new_messages = context[session.last_prompt_context_len:]
-        return session.last_prompt_tokens + (estimate_tokens(new_messages) if new_messages else 0)
-
-    return estimate_tokens(context, tools)
-
-
 def compute_cap(window: int, compaction_cfg: Dict[str, Any] | None = None) -> int:
     """Return the usable token cap below the model's context window.
 
@@ -188,7 +148,8 @@ def compute_cap(window: int, compaction_cfg: Dict[str, Any] | None = None) -> in
 
 
 # ---------------------------------------------------------------------------
-# Reactive compaction: summarize older turns into a fixed six-section digest.
+# Compaction: the in-flight turn's work becomes a hand-over the model writes for
+# itself; earlier turns become a running six-section summary.
 # ---------------------------------------------------------------------------
 
 
@@ -227,16 +188,8 @@ Rules:
 - Output ONLY the document."""
 
 
-# How many trailing messages compaction preserves verbatim. Everything older —
-# including the older tool-call trail of the *current* in-flight turn — is
-# eligible to be folded into the summary. Keeping a recent window lets the model
-# continue coherently from what it most recently saw; the summary carries the
-# rest. Overridable via the ``compaction`` config block's ``keep_recent_messages``.
-DEFAULT_KEEP_RECENT = 8
-
-
 def _render_messages_for_summary(messages):
-    """Flatten messages into readable text for the summarizer's input.
+    """Flatten messages into readable text for the summarizer and hand-over.
 
     Harness steer messages (``steer`` flag set — see ``Session.append_steer``)
     are relabeled ``harness`` instead of ``user`` so the summarizer never
@@ -263,194 +216,148 @@ def _render_messages_for_summary(messages):
             content = json.dumps(content)
         calls = m.get("tool_calls") or []
         if calls:
-            names = ", ".join(
-                (c.get("function", {}) or {}).get("name", "") for c in calls if isinstance(c, dict)
+            # Name AND arguments: the paths and commands a call carried are the
+            # identifiers a summary or hand-over must keep verbatim.
+            rendered_calls = ", ".join(
+                f"{fn.get('name', '')}({fn.get('arguments', '')})"
+                for fn in ((c.get("function") or {}) for c in calls if isinstance(c, dict))
             )
-            content = (content + f"  [tool_calls: {names}]").strip()
+            content = (content + f"  [tool_calls: {rendered_calls}]").strip()
         lines.append(f"{role}: {content}")
     return "\n".join(lines)
 
 
-def _fold_boundary(
-    messages: List[Dict[str, Any]],
-    summary_covers: int,
-    keep_recent: int,
-    budget: int | None,
-) -> int | None:
-    """Choose the fold boundary: summarize ``[summary_covers:cut]``, keep ``[cut:]``.
+# The hand-over the model writes for itself when its turn is folded. Chalie's
+# prompt, verbatim: proven on the same job (resuming one long agentic turn).
+HANDOVER_PROMPT = (
+    "Summarize this turn's messages and tool results into a hand-over that will "
+    "carry you forward when you resume. Trim heavily — keep only the data you need "
+    "to continue this task. Include verbatim any identifiers needed to continue: "
+    "file paths, URLs, commands, IDs, key values — never paraphrase them. "
+    "Acknowledge prose, failed tool calls, and pivots in terse bullets so you do "
+    "not retry dead ends. Keep the hand-over to a maximum of 3 paragraphs; the "
+    "shorter the better. CRITICAL: you MUST end with a list of what is pending and "
+    "your current plan to accomplish it. Write in first person — this hand-over "
+    "will be provided to you when you resume."
+)
 
-    Starts from "keep the last *keep_recent* messages", then folds the oldest
-    unfolded messages forward only while the region's rendered token estimate
-    stays within *budget* (so the summary call itself never overflows). The kept
-    tail must not begin on a ``tool`` message — a tool result whose originating
-    ``assistant`` tool-call was folded into the summary would be an orphan the
-    provider rejects — so the boundary is walked back off any leading tool row.
-
-    Crucially this treats the current in-flight turn's older tool-call trail as
-    foldable, which is what lets a single long turn (e.g. one-shot mode) be
-    compacted at all — the old "summarize only completed prior turns" boundary
-    was a no-op for a session with just one user message.
-
-    Args:
-        messages: The full ``session._messages`` list.
-        summary_covers: Watermark — messages before this are already summarized.
-        keep_recent: Minimum number of trailing messages to preserve verbatim.
-        budget: Token ceiling for the region handed to the summarizer, or ``None`` for no ceiling (``force_fold``).
-
-    Returns:
-        The exclusive fold boundary ``cut`` (``> summary_covers``), or ``None``
-        when no valid boundary beyond the watermark exists (cannot make progress).
-    """
-    max_cut = len(messages) - keep_recent
-    if max_cut <= summary_covers:
-        return None
-
-    total = 0
-    cut = summary_covers
-    for i in range(summary_covers, max_cut):
-        tokens = estimate_tokens([messages[i]])
-        # Always fold at least one message (a lone over-budget row cannot be
-        # split); otherwise stop once adding the next row would breach budget.
-        if budget is not None and total + tokens > budget and cut > summary_covers:
-            break
-        total += tokens
-        cut = i + 1
-
-    while cut > summary_covers and messages[cut].get("role") == "tool":
-        cut -= 1
-    if cut <= summary_covers:
-        return None
-    return cut
-
-
-def compact(session: "Session", client, window: int, compaction_cfg=None) -> bool:
-    """Fold older messages into a running summary and advance the watermark.
-
-    Summarizes the region ``[_summary_covers:cut]`` — where *cut* preserves a
-    recent tail and keeps the summarizer's own request within budget (see
-    ``_fold_boundary``) — folding any prior summary forward for continuity, then
-    installs the result via ``session.set_summary``. Unlike the earlier version,
-    the fold boundary may advance *into* the current in-flight turn, so a single
-    long turn can be reduced instead of dead-ending in a give-up. The on-disk
-    transcript is never touched; only the assembled view shrinks.
-
-    Args:
-        session: The active Session.
-        client: An LLMClient used to produce the summary.
-        window: The model's context window — bounds the summarizer's own request.
-        compaction_cfg: The ``compaction`` config block (``keep_recent_messages``,
-            plus the shared ``reserve_ratio`` / ``reserve_min_tokens`` cap knobs).
-
-    Returns:
-        True if a new summary was produced and installed; False if no foldable
-        region remains or the summary call made no progress (caller treats False
-        as "cannot compact further").
-    """
-    cfg = compaction_cfg or {}
-    keep_recent = int(cfg.get("keep_recent_messages", DEFAULT_KEEP_RECENT))
-    msgs = session._messages
-
-    # Reserve room for the summarizer's fixed overhead (its system prompt and any
-    # prior summary folded in) so the region we hand it cannot breach the cap.
-    cap = compute_cap(window, cfg)
-    prior = session._summary or ""
-    fixed = estimate_tokens(
-        [
-            {"role": "system", "content": COMPACTION_SYSTEM_PROMPT},
-            {"role": "user", "content": prior},
-        ]
-    )
-    budget = max(cap - fixed, 1)
-
-    cut = _fold_boundary(msgs, session._summary_covers, keep_recent, budget)
-    if cut is None:
-        return False
-
-    material = _render_messages_for_summary(msgs[session._summary_covers:cut])
-    if prior:
-        material = (
-            "Previous summary of even earlier turns:\n"
-            + prior
-            + "\n\nConversation since that summary:\n"
-            + material
-        )
-
-    request = [
-        {"role": "system", "content": COMPACTION_SYSTEM_PROMPT},
-        {"role": "user", "content": material},
-    ]
-    try:
-        response = client.chat(request, None)
-    except OverCapError:
-        # A single row larger than the whole budget can still be handed over
-        # (it cannot be split). If the provider rejects even that, compaction
-        # genuinely cannot reduce further — report no progress instead of
-        # crashing the turn with an unhandled overflow.
-        return False
-    # The compaction summary is a real (token-billed) LLM call — count it in the
-    # session's usage stats too, with zero tool calls.
-    session.record_llm_call(response.prompt_tokens, response.completion_tokens, 0)
-    summary_text = (response.text or "").strip()
-
-    # A blank summary (e.g. a reasoning model that emitted only hidden reasoning
-    # and no content) cannot reduce the context. Do not install it; report that
-    # compaction made no progress so the caller gives up honestly instead of
-    # silently looping on an empty, ignored summary.
-    if not summary_text:
-        return False
-
-    session.set_summary(summary_text, cut)
-    return True
-
-
-# Cliff last-resort: when ``compact`` cannot get the context under cap,
-# ``force_fold`` advances the watermark past all but the most recent
-# ``DEFAULT_FORCE_KEEP_RECENT`` messages with NO summarizer call — accepting
-# that dropping old context outright is the lesser evil than failing the turn.
-# Smaller than ``DEFAULT_KEEP_RECENT`` so it frees space the normal fold (which
-# keeps 8) could not, and the only path that rescues a session with a few very
-# large messages where ``compact`` returns False immediately (nothing foldable
-# at keep_recent=8). Overridable via the ``compaction`` block's
-# ``force_keep_recent_messages``.
-DEFAULT_FORCE_KEEP_RECENT = 2
-
-# Summary seeded only when force_fold runs with no prior summary, so
-# ``assemble_context``'s tail-slice (keyed on a truthy ``_summary``) engages.
-_FORCE_FOLD_MARKER = (
-    "Earlier turns were dropped to fit the context window — compaction could "
-    "not summarize them down further. Re-read any files you still need."
+# Stands in for the hand-over when its call fails or returns nothing, so a fold
+# never leaves a gap. The task itself is always shown verbatim above it.
+_HANDOVER_FALLBACK = (
+    "My earlier work on this task was cut off to fit the context window and could "
+    "not be summarized. I must use my tools to pick up where I left off."
 )
 
 
-def force_fold(session: "Session", compaction_cfg=None) -> bool:
-    """Last-resort free eviction: drop all but the most recent messages, no LLM.
+def _telemetry(text: str) -> None:
+    print(ui.telemetry(text), file=sys.stderr)
 
-    Advances ``session``'s summary watermark past everything older than the last
-    ``force_keep_recent_messages`` (default 2) messages, with no summarizer
-    call. Used when ``compact`` cannot get the assembled context under cap: the
-    older context is lost outright (no summary covers it) rather than failing
-    the whole turn — the lesser evil at the cliff. This is the only path that
-    rescues a session with a few very large messages, where ``compact`` returns
-    False immediately (nothing foldable at ``keep_recent``=8). Reuses
-    ``_fold_boundary`` so the kept tail never begins on an orphaned ``tool`` row.
+
+def _summarize(client, session: "Session", system_prompt: str, material: str, what: str) -> str:
+    """One no-tools call; returns its text, or "" when it failed or said nothing."""
+    try:
+        response = client.chat(
+            [{"role": "system", "content": system_prompt}, {"role": "user", "content": material}],
+            None,
+        )
+    except Exception as exc:  # the fold must still happen; say why it is degraded
+        _telemetry(f"compaction: {what} call failed ({type(exc).__name__}: {exc})")
+        return ""
+    session.record_llm_call(response.prompt_tokens, response.completion_tokens, 0)
+    text = (response.text or "").strip()
+    if not text:
+        _telemetry(f"compaction: {what} call returned no text")
+    return text
+
+
+def _hand_over(session: "Session", client, task: int) -> bool:
+    """Fold the in-flight turn's work, up to its newest round, into a hand-over.
+
+    The newest round (the last assistant message and everything after it) stays
+    verbatim. Everything the hand-over reads was therefore part of a request
+    the provider already accepted, so the hand-over call itself always fits,
+    even when the newest tool results are what pushed the context over.
+    A previous hand-over of this turn is read in place of the rows it replaced,
+    so a second fold builds on the first.
+
+    Returns:
+        True when a hand-over was installed; False when there was no work
+        between the task (or the previous hand-over) and the newest round.
+    """
+    messages = session._messages
+    newest = next(
+        (i for i in range(len(messages) - 1, task, -1) if messages[i].get("role") == "assistant"),
+        -1,
+    )
+    current = bool(session._handover) and session._handover_covers > task
+    start = session._handover_covers if current else task + 1
+    if newest <= start:
+        return False
+
+    parts = [_render_messages_for_summary([messages[task]])]
+    if current:
+        parts.append(f"your earlier hand-over: {session._handover}")
+    parts.append(_render_messages_for_summary(messages[start:newest]))
+    material = "\n".join(parts)
+
+    text = _summarize(client, session, HANDOVER_PROMPT, material, "hand-over") or _HANDOVER_FALLBACK
+    session.set_handover(text, newest)
+    _telemetry(
+        f"compaction: handed over {newest - start} message(s) "
+        f"({len(material)} chars) as {len(text)} chars"
+    )
+    return True
+
+
+def _summarize_earlier(session: "Session", client, task: int) -> bool:
+    """Fold the earlier turns, never the in-flight one, into the running summary.
+
+    Reads them as the model saw them (collapsed to user rows and final
+    answers), chained onto the previous summary. The watermark advances even
+    when the summary call fails, so a fold can never silently make no progress;
+    the previous summary is kept in that case.
+
+    Returns:
+        True when the watermark advanced; False when no earlier turn was left.
+    """
+    covers = session._summary_covers
+    if task <= covers:
+        return False
+    material = _render_messages_for_summary(
+        session_context.collapse_turns(session._messages[covers:task])
+    )
+    prior = session._summary or ""
+    if not material.strip():
+        session.set_summary(prior or None, task)
+        return True
+    if prior:
+        material = (
+            "Previous summary of even earlier turns:\n" + prior
+            + "\n\nConversation since that summary:\n" + material
+        )
+    text = _summarize(client, session, COMPACTION_SYSTEM_PROMPT, material, "summary")
+    session.set_summary(text or prior or None, task)
+    return True
+
+
+def fold(session: "Session", client) -> bool:
+    """Make room in the context: hand over this turn's work, then fold earlier turns.
+
+    The hand-over is written first, so nothing is erased before its stand-in
+    exists. The in-flight turn's task is never folded: it stays verbatim in
+    the assembled context.
 
     Args:
         session: The active Session.
-        compaction_cfg: The ``compaction`` config block
-            (``force_keep_recent_messages``).
+        client: An LLMClient for the hand-over and summary calls (no tools).
 
     Returns:
-        True if the watermark advanced; False if nothing remained to fold
-        (already at or below the force-keep tail), so the caller gives up.
+        True when the assembled context changed; False when nothing was left to
+        fold, so the caller must not expect a smaller context.
     """
-    cfg = compaction_cfg or {}
-    keep_recent = int(cfg.get("force_keep_recent_messages", DEFAULT_FORCE_KEEP_RECENT))
-    msgs = session._messages
-    # No summarizer call, so no input budget — pass None so _fold_boundary
-    # imposes no ceiling (there is no summarizer call). The boundary still walks
-    # back off an orphaning tool row.
-    cut = _fold_boundary(msgs, session._summary_covers, keep_recent, None)
-    if cut is None:
+    task = session_context.task_index(session._messages)
+    if task < 0:
         return False
-    session.set_summary(session._summary or _FORCE_FOLD_MARKER, cut)
-    return True
+    handed_over = _hand_over(session, client, task)
+    summarized = _summarize_earlier(session, client, task)
+    return handed_over or summarized

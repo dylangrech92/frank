@@ -5,7 +5,7 @@ that edits, re-edits, and never reaches the end-of-turn gate is never steered
 toward observed-output-first debugging. The reproduce-before-edit steer closes
 that gap upstream: the first
 relevant file mutation of a turn that has run nothing to observe the problem gets
-a fold-surviving steer, once per turn, appended after the round's tool results.
+a steer, once per turn, appended after the round's tool results.
 This script drives that against the *real* production hot path
 (``agent.handle_user_message`` with a stub LLM client, no network) and asserts:
 

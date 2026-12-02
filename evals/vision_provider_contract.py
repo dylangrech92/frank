@@ -530,11 +530,11 @@ def check_vision_takes_image_main_gets_text() -> list[str]:
                         "attached despite a configured vision provider"
                     )
 
-                # The spliced row rides the user role, so the pruner's boundary
-                # scan must be told it is not a turn start — otherwise every
+                # The spliced row rides the user role, so the assembler's
+                # boundary scan must be told it is not a turn start — otherwise every
                 # screenshot folds away the tool scaffolding of the run that took
                 # it, exactly the trap a real image attachment already avoids.
-                pruned = session_context._prune_messages(list(session._messages))
+                pruned = session_context.assemble_context(session, [])
                 if not any(
                     m.get("role") == "assistant" and m.get("tool_calls") for m in pruned
                 ):

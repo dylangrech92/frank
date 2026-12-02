@@ -1,12 +1,10 @@
-"""One chat call, made only once the context provably fits under the cap.
+"""One chat call, folding the context first when the provider says it is full.
 
-``_run_llm_with_compaction`` is the single place a turn talks to the model. It
-owns the whole pre-flight ladder — the summarizer loop with its thrash guard,
-then the free ``force_fold`` last resort — and the ``OverCapError`` retry for
-when the provider rejects the request despite the estimate. ``_record_llm_usage``
-closes that loop: it folds the response's real token counts back into the
-calibration the next pre-flight estimate is built from. The two live together
-because the ladder's accuracy depends on the recording running after every call.
+``_run_llm_with_compaction`` is the single place a turn talks to the model. Its
+gate reads the provider's own count: when the previous response's real prompt
+size reached the cap, or the provider rejects a request as too long, the turn
+is folded (``compaction.fold``) before the call is made. ``_record_llm_usage``
+records that count after every call, which is what re-arms the gate.
 """
 
 from __future__ import annotations
@@ -27,27 +25,25 @@ from turn.state import _TurnState
 # each stalled attempt can already burn the full per-read-gap timeout.
 _MAX_STREAM_STALL_RETRIES = 2
 
+# Folds allowed in a row without one successful call, as in Chalie: past this,
+# the request cannot be made to fit and the turn ends as over the cap.
+_FOLD_RECOVERY_LIMIT = 3
+
 
 def _record_llm_usage(
     session: Session,
     state: "_TurnState",
     response: ChatResponse,
     est: int,
-    context: list[dict],
 ) -> None:
     """Fold a completed chat response's token usage into session + turn stats.
 
-    S2 real ``prompt_tokens`` usage remembered together with where this context
-    ended so the next trigger check can compose real + delta, S4 per-turn usage
+    The real ``prompt_tokens`` (the compaction gate's input), S4 per-turn usage
     accumulation on ``turn_report``, and the cumulative stats.json row. Usage
     fields stay ``None`` all turn on providers that never report usage.
     """
     if response.prompt_tokens is not None:
-        # S2 — remember the real prompt_tokens (plus where this context ended)
-        # so the next pre-flight trigger check can compose real + delta instead
-        # of re-estimating the whole transcript from scratch.
         session.last_prompt_tokens = response.prompt_tokens
-        session.last_prompt_context_len = len(context)
         print(
             ui.telemetry(
                 f"usage: actual prompt_tokens={response.prompt_tokens} "
@@ -82,19 +78,15 @@ def _remeasure(
     state: "_TurnState",
     tool_schemas: list[dict],
     step: str | None = None,
-) -> tuple[list[dict], int, int]:
-    """Re-assemble the context and re-estimate its token signal.
+) -> tuple[list[dict], int]:
+    """Re-assemble the context and estimate its size.
 
-    The single measurement atom used at the top of each loop pass and after
-    every compaction/force-fold step. Returns the assembled ``context``, its
-    raw ``estimate_tokens`` figure, and the ``trigger_estimate`` to compare
-    against ``state.cap``. ``step`` tags the telemetry line with the step
-    counter (``"post-compaction"`` / ``"force-fold"``) or is ``None`` for the
-    plain pre-flight measurement.
+    The estimate is for telemetry and the oversize-result guard; the gate
+    itself reads the provider's real count. ``step`` tags the telemetry line
+    (``"post-compaction"``) or is ``None`` for the plain pre-call measurement.
     """
     context = session.assemble_context()
     est = compaction.estimate_tokens(context, tool_schemas)
-    trigger = compaction.trigger_estimate(session, context, tool_schemas)
     tag = "" if step is None else f" [{step} #{state.compactions}]"
     print(
         ui.telemetry(
@@ -102,7 +94,27 @@ def _remeasure(
         ),
         file=sys.stderr,
     )
-    return context, est, trigger
+    return context, est
+
+
+def _fold(
+    session: Session,
+    client: LLMClient,
+    state: "_TurnState",
+    tool_schemas: list[dict],
+    reason: str,
+) -> bool:
+    """Fold the context once; True when it changed (``compaction.fold``)."""
+    print(ui.telemetry(f"compaction: {reason}"), file=sys.stderr)
+    if not compaction.fold(session, client):
+        print(ui.telemetry("compaction: nothing left to fold"), file=sys.stderr)
+        return False
+    state.compactions += 1
+    # The recorded count described the context before the fold; the next
+    # response re-arms the gate with a fresh one.
+    session.last_prompt_tokens = None
+    _remeasure(session, state, tool_schemas, "post-compaction")
+    return True
 
 
 def _run_llm_with_compaction(
@@ -114,79 +126,39 @@ def _run_llm_with_compaction(
     verbose: bool,
     on_delta: Callable[[str], None] | None,
 ) -> ChatResponse | str:
-    """Compact the assembled context under cap, then make one chat call.
+    """Make one chat call, folding the context first whenever it is full.
 
-    Runs the full pre-flight compaction ladder (summarizer loop with a thrash
-    guard, then the free force_fold last resort), makes one ``client.chat``
-    call per attempt, and folds the successful response's usage into the
-    session/turn stats. When the provider rejects the request with ``OverCapError`` despite
-    the estimate, it compacts once and retries the whole cycle. When the SSE
-    stream dies without a complete response (``StreamStalledError``), the call
-    is re-issued up to ``_MAX_STREAM_STALL_RETRIES`` times — the context is
-    unchanged by the failed call, and this is the one caller that may retry
-    past forwarded deltas: fragments already streamed belong to the abandoned
-    response, the retried call re-delivers the whole answer, and the telemetry
-    line between them makes the discard visible.
+    The gate: the previous response's real prompt size reached ``state.cap``,
+    or the provider rejected this request as too long (``OverCapError``). Either
+    one folds the context (``compaction.fold``). A gate fold that finds nothing
+    left to fold still sends the request, since the cap sits below the window
+    and the provider has the final say; a rejection with nothing left to fold,
+    or ``_FOLD_RECOVERY_LIMIT`` folds in a row without a successful call, ends
+    the turn as over the cap. When the SSE stream dies without a complete
+    response (``StreamStalledError``), the call is re-issued up to
+    ``_MAX_STREAM_STALL_RETRIES`` times — the context is unchanged by the failed
+    call, and this is the one caller that may retry past forwarded deltas:
+    fragments already streamed belong to the abandoned response, the retried
+    call re-delivers the whole answer, and the telemetry line between them makes
+    the discard visible.
 
     Returns the ``ChatResponse`` on success, or the over-cap give-up string
-    (already delivered to the transcript/on_delta) when compaction is exhausted
-    — the caller returns that string as the turn's answer.
+    (already delivered to the transcript/on_delta) — the caller returns that
+    string as the turn's answer.
     """
-    # Thrash guard: bail out of the summarizer loop after this many consecutive
-    # compactions that failed to reduce the context (further calls won't
-    # converge) and fall through to the force_fold last resort.
-    max_non_shrink = 2
     stream_stalls = 0
+    folds = 0
 
     while True:
-        # Pre-flight: keep the assembled request at or below the shared cap,
-        # compacting older turns before the call is ever made.
-        context, est, trigger = _remeasure(session, state, tool_schemas)
-        # S2 — usage-driven trigger: real prompt_tokens from the last response
-        # plus an estimate of what was appended since, when available;
-        # otherwise the plain whole-context estimate. See
-        # compaction.trigger_estimate for the composition rationale.
-        if session.last_prompt_tokens is not None:
-            print(
-                ui.telemetry(
-                    f"trigger: ~{trigger} tokens (real {session.last_prompt_tokens} "
-                    f"+ delta)"
-                ),
-                file=sys.stderr,
+        if session.last_prompt_tokens is not None and session.last_prompt_tokens >= state.cap:
+            folds += 1
+            if folds > _FOLD_RECOVERY_LIMIT:
+                return _over_cap_giveup(session, state, on_delta)
+            _fold(
+                session, client, state, tool_schemas,
+                f"last prompt was {session.last_prompt_tokens} tokens (cap {state.cap})",
             )
-        non_shrink_streak = 0
-        while trigger > state.cap:
-            if not compaction.compact(
-                session, client, state.window, state.comp_cfg
-            ):
-                # Summarization exhausted (budget or nothing foldable) — break
-                # to the force_fold last resort rather than dead-ending.
-                break
-            state.compactions += 1
-            # Compaction reshaped the assembled context (summary spliced in),
-            # so the prior real-usage baseline's index no longer lines up.
-            session.last_prompt_tokens = None
-            prev_trigger = trigger
-            context, est, trigger = _remeasure(session, state, tool_schemas, "post-compaction")
-            # Thrash guard: stop paying for summarizer calls that aren't
-            # reducing the context. Two consecutive no-reduction compactions
-            # mean further calls won't converge — fall through to force_fold.
-            if trigger >= prev_trigger:
-                non_shrink_streak += 1
-                if non_shrink_streak >= max_non_shrink:
-                    break
-            else:
-                non_shrink_streak = 0
-
-        # Overflow ladder: summarization could not get under cap. As a last
-        # resort, drop all but the most recent messages with no LLM call (older
-        # context is lost rather than failing the turn), then re-check.
-        if trigger > state.cap and compaction.force_fold(session, state.comp_cfg):
-            state.compactions += 1
-            session.last_prompt_tokens = None
-            context, est, trigger = _remeasure(session, state, tool_schemas, "force-fold")
-        if trigger > state.cap:
-            return _over_cap_giveup(session, state, on_delta)
+        context, est = _remeasure(session, state, tool_schemas)
 
         if verbose:
             msg_lines: list[str] = []
@@ -215,19 +187,11 @@ def _run_llm_with_compaction(
             state.turn_report["usage"]["llm_calls"] += 1
             response: ChatResponse = client.chat(context, tool_schemas, chat_delta_cb)
         except OverCapError:
-            # Provider rejected on length despite the estimate — compact and
-            # retry; if summarization can't help, fall back to force_fold.
-            if compaction.compact(
-                session, client, state.window, state.comp_cfg
+            folds += 1
+            if folds > _FOLD_RECOVERY_LIMIT or not _fold(
+                session, client, state, tool_schemas, "the provider rejected the request as too long"
             ):
-                state.compactions += 1
-            elif compaction.force_fold(session, state.comp_cfg):
-                state.compactions += 1
-            else:
                 return _over_cap_giveup(session, state, on_delta)
-            # Same reasoning as the pre-flight compaction path above: the
-            # baseline this real measurement was keyed to no longer applies.
-            session.last_prompt_tokens = None
             continue
         except StreamStalledError as exc:
             # The SSE stream died without a complete response (llm.py already
@@ -250,5 +214,5 @@ def _run_llm_with_compaction(
             continue
 
         state.est = est
-        _record_llm_usage(session, state, response, est, context)
+        _record_llm_usage(session, state, response, est)
         return response

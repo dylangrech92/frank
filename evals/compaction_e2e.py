@@ -1,43 +1,46 @@
-"""Deterministic end-to-end check of the harness's compaction guarantees.
+"""End-to-end check of mid-turn compaction on the real turn loop (stub LLM).
 
-Replaces the old live ``compaction_coherence`` scenario, whose trigger depended
-on how verbosely a real local model happened to answer (so it passed only
-occasionally). This drives the *real* production turn loop
-(``agent.handle_user_message``) with a scripted stub LLM under a tiny
-``context_limit``, so the compaction ladder fires on every run and the
-harness-side guarantees can be asserted exactly. Model-recall *quality* — whether
-a live model still remembers folded facts — is intentionally out of scope here;
-that is a property of the model, not the harness, and cannot be gated
-deterministically.
+Drives ``agent.handle_user_message`` with a scripted stub whose responses
+report a real ``prompt_tokens`` figure, the gate's only input. Each scenario runs
+in a throwaway project (chdir'd so tool paths resolve; cwd restored after).
 
-Two scenarios, each in its own throwaway temp project dir (chdir'd so read_file
-resolves against cwd; the cwd is restored afterward):
+Fold mid-edit (the failure this design fixes: after a fold the model could not
+see anything it read, re-read in a loop, and the turn was force-finalized):
 
-    Normal fold — the stub inflates the transcript with long assistant turns
-        until compaction fires, the summarizer returns a short canned digest,
-        and the stub then emits a plain final answer. Asserts (failure-list
-        style):
-          1. trigger + splice — the summarizer was called at least once, the
-             watermark advanced, and the reassembled context now fits the cap.
-          2. coherence anchor — the original user request survives verbatim in
-             the assembled context (re-injected as the task anchor once folded
-             behind the watermark), so the goal is never lost.
-          3. tail hygiene — no ``tool`` rows and no ``tool_calls`` from before
-             the fold watermark survive in the assembled tail.
-          4. turn completes — the scripted final answer is returned (not the
-             over-cap give-up, not an exception) and ``turn_report['answer']``
-             matches it.
+  1. read ``target.py``; 2. read ``other.py`` with a response at the cap, so the
+  gate folds before the next call; 3. re-read ``target.py``; 4. edit it using
+  the text it just read; 5. answer. Asserts:
 
-    Force-fold overflow — the summarizer is USELESS (it echoes its own input,
-        so ``compact`` never shrinks the context). Asserts the turn still
-        terminates with a string (the over-cap give-up, never a raise or hang),
-        that the summarizer loop ran and thrashed (>= 1 summarizer call), and
-        that the free ``force_fold`` last resort engaged (its telemetry appears
-        on stderr).
+  a. exactly one hand-over call; it read the task, the first read's call
+     arguments and its full result, and NOT the newest round;
+  b. the first request after the fold is exactly [system, task, hand-over,
+     newest round] — the first read's result is gone, the newest is verbatim;
+  c. the re-read's result is visible in the next request (the amnesia bug);
+  d. the edit landed on disk, no call was blocked, and the gate did not fire
+     again on the count from before the fold;
+  e. the task is still the second message in the last request, after a steer;
+  f. between folds the request only grows at the end (prompt-cache prefix).
 
-Exits 0 on success, 1 on any assertion failure or unexpected exception. Runs
-with the repo root on ``sys.path`` (evals/run.py inserts it before running this
-file) and touches no repo files.
+Folds again: a later response at the cap in the same turn folds a second time
+(the gate re-arms from each response).
+
+Stall after a fold: the stream dies on the first call after a fold; the retry
+does not fold again on the count from before the fold.
+
+Rejected request: the provider rejects one request as too long; the turn folds,
+re-sends the post-fold layout, and completes.
+
+Nothing left to fold: the provider keeps rejecting; the turn ends with the
+over-cap answer after one hand-over, never a raise or a hang.
+
+Recovery bound: with a fold that always claims progress, the turn ends after
+``_FOLD_RECOVERY_LIMIT`` folds in a row without a successful call.
+
+Hand-over fails: the hand-over call raises; the fallback stands in and the turn
+completes.
+
+Exits 0 on success, prints ``FAIL [...]`` lines and exits 1 otherwise. Runs with
+the repo root on ``sys.path`` and touches no repo files.
 """
 
 from __future__ import annotations
@@ -45,312 +48,328 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
 
 from evals._stub import _StubClient, disable_memory_hooks
 
-# A distinctive original request — checked verbatim to prove the task anchor is
-# re-injected after the user message is folded behind the watermark.
-ORIGINAL_TASK = (
-    "ZEBRA-ANCHOR-7731: give me a full architectural analysis of the fixture "
-    "modules and how their helpers compose."
-)
-
-# ~700 tokens of filler per assistant turn — several turns push the assembled
-# transcript past the (tiny) cap so the compaction ladder must engage.
-_FILLER = (
-    "This paragraph is deterministic filler that inflates the running transcript "
-    "so the reactive compaction ladder is forced to engage on every run. "
-) * 55
-
-# A short, well-formed six-section digest the normal summarizer returns; short
-# enough that installing it drops the assembled context back under the cap.
-_CANNED_SUMMARY = (
-    "## Task\nZEBRA-ANCHOR-7731 architectural analysis of the fixture modules.\n"
-    "## State\nSeveral fixture modules were read and discussed.\n"
-    "## Files-touched\nf0.py..f9.py — small fixture helpers, read only.\n"
-    "## Open\nNothing outstanding.\n"
-    "## Decisions\nKeep the analysis grounded in the fixtures.\n"
-    "## Last\nAbout to deliver the consolidated analysis.\n"
-)
-
-_FINAL_ANSWER = "Consolidated analysis complete: the fixture helpers compose cleanly."
-
-# A digest larger than any cap this scenario uses, on its own — the "useless
-# summarizer" installs it so no amount of folding can bring the assembled
-# context under the cap (the digest alone already exceeds it), forcing the
-# thrash guard and then the free force_fold last resort. Sized well above
-# check_force_fold_overflow's cap (measured ~8x margin at the constants
-# below), not just relative to _FILLER, since tool-schema overhead is now a
-# large fixed part of every estimate and only the message-side of the budget
-# is what compaction can ever shrink.
-_OVERSIZED_SUMMARY = _FILLER * 16
+TASK = "ZEBRA-7731: in target.py change VALUE from 'OLD-7731' to 'NEW-7731'."
+TARGET = "VALUE = 'OLD-7731'\nTARGET_ONLY_MARKER = 1\n"
+OTHER = "OTHER_ONLY_MARKER = 55\n"
+HANDOVER = "HANDOVER-TEXT: I read target.py (VALUE = 'OLD-7731'). Pending: edit it."
+FINAL = "Changed VALUE to NEW-7731."
+WINDOW = 200_000
 
 
-def _make_fixtures(project_dir: Path, n: int) -> list[str]:
-    """Write *n* tiny distinct fixture modules and return their relative names."""
-    names = []
-    for i in range(n):
-        name = f"f{i}.py"
-        (project_dir / name).write_text(
-            f'"""Fixture helper module {i}."""\n\n\ndef helper_{i}(x):\n    return x + {i}\n',
-            encoding="utf-8",
-        )
-        names.append(name)
-    return names
+def _project() -> Path:
+    tmp = Path(tempfile.mkdtemp(prefix="compaction-e2e-"))
+    (tmp / "target.py").write_text(TARGET, encoding="utf-8")
+    (tmp / "other.py").write_text(OTHER, encoding="utf-8")
+    return tmp
 
 
-def _inflating_factory(session, fixtures, stop_when_summarized: bool):
-    """Return a single adaptive turn factory reused for every scripted call.
-
-    Each call emits a long filler turn plus a *distinct* ``read_file`` call.
-    Both the arguments and the filler's leading sentence vary per round, so
-    neither the repeat-call guard nor the narration-runaway guard (which force-
-    finalizes a turn re-emitting byte-identical prose on tool-bearing rounds)
-    ends the turn before compaction can be observed — the loop stays alive and
-    the transcript keeps growing. When *stop_when_summarized* is set, the factory
-    switches to a plain final answer as soon as a summary exists — i.e. once
-    compaction has fired — so the normal scenario terminates cleanly right after
-    the fold.
-    """
+def _call(name: str, arguments: dict, prompt_tokens: int = 1000):
+    from evals._stub import _next_call_id
     from llm import ChatResponse, ToolCall
 
-    state = {"n": 0}
-
     def factory():
-        if stop_when_summarized and session._summary:
-            return ChatResponse(text=_FINAL_ANSWER, tool_calls=[])
-        i = state["n"]
-        state["n"] += 1
-        tc = ToolCall(
-            id=f"call-{i}",
-            name="read_file",
-            arguments={"path": fixtures[i % len(fixtures)]},
-        )
-        return ChatResponse(text=f"Analysis pass {i}. {_FILLER}", tool_calls=[tc])
+        tc = ToolCall(id=_next_call_id("call"), name=name, arguments=dict(arguments))
+        return ChatResponse(text="", tool_calls=[tc], prompt_tokens=prompt_tokens)
 
     return factory
 
 
-def _short_summarizer(messages):
-    """Summarizer stub that installs a short digest (compaction actually shrinks)."""
+def _final():
     from llm import ChatResponse
 
-    return ChatResponse(text=_CANNED_SUMMARY)
+    return lambda: ChatResponse(text=FINAL, tool_calls=[], prompt_tokens=1000)
 
 
-def _useless_summarizer(messages):
-    """Summarizer stub that returns an oversized digest, so ``compact`` never shrinks.
+def _raise_overcap():
+    from llm import OverCapError
 
-    A real summarizer condenses; this one installs a digest larger than the test
-    window, so every fold leaves the assembled context over cap — the thrash
-    guard trips and the ladder falls through to the free force_fold last resort.
-    """
+    def factory():
+        raise OverCapError("prompt is too long for the context window")
+
+    return factory
+
+
+def _handover_ok(seen: list):
     from llm import ChatResponse
 
-    return ChatResponse(text=_OVERSIZED_SUMMARY)
+    def summarizer(messages):
+        seen.append(messages)
+        return ChatResponse(text=HANDOVER)
+
+    return summarizer
 
 
-def check_normal_fold() -> list[str]:
-    """Compaction fires, splices a digest under cap, keeps the anchor, and ends."""
+def _run(script, summarizer, mode: str = "code"):
+    """Run one turn; return (answer, client, stderr text, target.py afterwards)."""
     disable_memory_hooks()
     import agent
-    import compaction
     import tools.registry as registry
     from session import Session
 
-    # agent.handle_user_message dispatches read_file through the real
-    # registry, which requires an active mode (registry.schemas() raises
-    # RuntimeError otherwise). 'research' is the narrowest mode that still
-    # contains read_file (a _COMMON_TOOLS member present in every mode) —
-    # this scenario is read-only by construction.
     saved_mode = registry.current_mode()
-    registry.activate_mode("research")
-
-    failures: list[str] = []
-    # Tool schemas are counted in every context estimate (compaction.py:
-    # "Tool schemas are always counted — they occupy real context on every
-    # call"), and mode-gating now loads a mode's *entire* declared tool set
-    # for the whole process rather than a small catalog-selected subset —
-    # 'research' alone is already several thousand tokens of schema. window
-    # must clear that fixed floor with real room to spare for several filler
-    # turns, or the very first cap check fails before the scenario's
-    # intended flow (several turns, then a fold) ever runs.
-    window = 12000
-    comp_cfg = {
-        "reserve_ratio": 0.1,
-        "reserve_min_tokens": 500,
-        "keep_recent_messages": 2,
-    }
-    cap = compaction.compute_cap(window, comp_cfg)
-
+    registry.activate_mode(mode)
     original_cwd = os.getcwd()
-    tmp = Path(tempfile.mkdtemp(prefix="compaction-e2e-normal-"))
+    tmp = _project()
     os.chdir(tmp)
+    err = io.StringIO()
     try:
-        fixtures = _make_fixtures(tmp, 10)
         session = Session(str(tmp), "test-model", "You are a test agent.")
-        factory = _inflating_factory(session, fixtures, stop_when_summarized=True)
-        client = _StubClient(
-            [factory],
-            max_calls=40,
-            context_limit=window,
-            summarizer=_short_summarizer,
-        )
-
-        answer = agent.handle_user_message(
-            ORIGINAL_TASK,
-            session,
-            client,  # pyright: ignore[reportArgumentType]
-            compaction_cfg=comp_cfg,
-            on_delta=None,
-        )
-
-        # 1. trigger + splice
-        if client.summarizer_calls < 1:
-            failures.append("compaction never fired (no summarizer call)")
-        if session._summary_covers <= 0:
-            failures.append(
-                f"watermark did not advance (covers={session._summary_covers})"
+        client = _StubClient(script, max_calls=20, context_limit=WINDOW, summarizer=summarizer)
+        with contextlib.redirect_stderr(err):
+            answer = agent.handle_user_message(
+                TASK, session, client, compaction_cfg={}, on_delta=None  # pyright: ignore[reportArgumentType]
             )
-        ctx = session.assemble_context()
-        est = compaction.estimate_tokens(ctx, agent.schemas())
-        if est > cap:
-            failures.append(
-                f"reassembled context ~{est} tokens still exceeds the cap {cap}"
-            )
-
-        # 2. coherence anchor — the original request survives verbatim.
-        joined = "\n".join(str(m.get("content", "")) for m in ctx)
-        if ORIGINAL_TASK not in joined:
-            failures.append(
-                "the original user request was not re-injected verbatim as the "
-                "task anchor after being folded behind the watermark"
-            )
-
-        # 3. tail hygiene — no tool scaffolding survives past the fold.
-        tail = ctx[2:]
-        if any(m.get("role") == "tool" for m in tail):
-            failures.append("a tool-role row survived past the compaction watermark")
-        if any("tool_calls" in m for m in tail):
-            failures.append("a tool_calls key survived past the compaction watermark")
-
-        # 4. turn completes with the scripted final answer.
-        if answer != _FINAL_ANSWER:
-            failures.append(
-                f"expected the scripted final answer {_FINAL_ANSWER!r}, got {answer!r}"
-            )
-        if session.turn_report.get("answer") != _FINAL_ANSWER:
-            failures.append(
-                f"turn_report['answer']={session.turn_report.get('answer')!r} "
-                f"does not equal the scripted final answer"
-            )
+        session.close()
+        return answer, client, err.getvalue(), (tmp / "target.py").read_text(encoding="utf-8")
     finally:
         os.chdir(original_cwd)
+        shutil.rmtree(tmp, ignore_errors=True)
         if saved_mode is not None:
             registry.activate_mode(saved_mode)
 
+
+def _cap() -> int:
+    import compaction
+
+    return compaction.compute_cap(WINDOW, {})
+
+
+def _text(messages) -> str:
+    return "\n".join(str(m.get("content", "")) for m in messages)
+
+
+def check_fold_mid_edit() -> list[str]:
+    from session_context import _HANDOVER_FRAME
+
+    seen: list = []
+    script = [
+        _call("read_file", {"path": "target.py"}),
+        _call("read_file", {"path": "other.py"}, prompt_tokens=_cap()),
+        _call("read_file", {"path": "target.py"}),
+        _call("edit_file", {"path": "target.py", "search": "'OLD-7731'", "replace": "'NEW-7731'"}),
+        _final(),
+    ]
+    answer, client, err, target = _run(script, _handover_ok(seen))
+    failures: list[str] = []
+
+    # a. the hand-over read everything up to the newest round, and not that round
+    if len(seen) != 1:
+        return [f"expected exactly 1 hand-over call, got {len(seen)}"]
+    material = _text(seen[0])
+    for needle, why in (
+        (TASK, "the task"),
+        ('"path": "target.py"', "the first read's call arguments"),
+        ("TARGET_ONLY_MARKER", "the first read's full result"),
+    ):
+        if needle not in material:
+            failures.append(f"hand-over input is missing {why} ({needle!r})")
+    if "OTHER_ONLY_MARKER" in material:
+        failures.append("hand-over input contains the newest round, which must stay verbatim")
+
+    # b. first post-fold request: [system, task, hand-over, newest round]
+    post = client.requests[2]
+    roles = [m.get("role") for m in post]
+    if roles != ["system", "user", "user", "assistant", "tool"]:
+        failures.append(f"post-fold layout is {roles}, expected system/user/user/assistant/tool")
+    else:
+        if post[1].get("content") != TASK:
+            failures.append(f"message 1 after the fold is not the task verbatim: {post[1].get('content')!r}")
+        if post[2].get("content") != _HANDOVER_FRAME + HANDOVER:
+            failures.append(f"message 2 after the fold is not the framed hand-over: {post[2].get('content')!r}")
+        if "OTHER_ONLY_MARKER" not in str(post[4].get("content")):
+            failures.append("the newest round's result is not verbatim after the hand-over")
+    if "TARGET_ONLY_MARKER" in _text(post):
+        failures.append("the folded read's result is still in the post-fold request")
+
+    # c. the re-read after the fold is visible to the model
+    if len(client.requests) < 4 or "TARGET_ONLY_MARKER" not in _text(client.requests[3]):
+        failures.append("the re-read after the fold is not visible in the next request")
+
+    # d. the edit landed and nothing was blocked
+    if "NEW-7731" not in target:
+        failures.append("the edit did not land on disk")
+    if "blocked" in err.lower() and "exact arguments" in err:
+        failures.append("a call was blocked by the repeat cap")
+    if "nothing left to fold" in err:
+        failures.append("the gate fired again on the count from before the fold")
+    if not str(answer).endswith(FINAL):
+        failures.append(f"turn did not complete with the scripted answer: {answer!r}")
+
+    # e. the task is still message 1 after a steer landed in this turn
+    last = client.requests[-1]
+    if not any(m.get("steer") for m in last):
+        failures.append("no steer reached the last request — the anchor check proves nothing")
+    if last[1].get("content") != TASK:
+        failures.append("after a steer, message 1 is no longer the task")
+
+    # f. between folds the request only grows at the end
+    for i in range(2, len(client.requests) - 1):
+        a, b = client.requests[i], client.requests[i + 1]
+        if b[: len(a)] != a:
+            failures.append(f"request {i + 1} does not extend request {i}: the cached prefix broke")
+            break
     return failures
 
 
-def check_force_fold_overflow() -> list[str]:
-    """A useless summarizer thrashes, force_fold engages, and the turn still ends."""
-    disable_memory_hooks()
-    import agent
-    import tools.registry as registry
-    from session import Session
+def check_folds_again() -> list[str]:
+    seen: list = []
+    script = [
+        _call("read_file", {"path": "target.py"}),
+        _call("read_file", {"path": "other.py"}, prompt_tokens=_cap()),
+        _call("read_file", {"path": "target.py"}),
+        _call("read_file", {"path": "other.py"}, prompt_tokens=_cap()),
+        _final(),
+    ]
+    answer, _client_, _err, _target = _run(script, _handover_ok(seen), mode="research")
+    failures = []
+    if len(seen) != 2:
+        failures.append(f"expected a second fold after a later response at the cap, got {len(seen)} hand-over(s)")
+    if answer != FINAL:
+        failures.append(f"turn did not complete after two folds: {answer!r}")
+    return failures
 
-    # See check_normal_fold: agent.handle_user_message needs an active mode
-    # to dispatch read_file. 'research' matches this scenario's read-only shape.
-    saved_mode = registry.current_mode()
-    registry.activate_mode("research")
 
-    failures: list[str] = []
-    # A larger window than the normal scenario so several full turns accumulate
-    # (transcript length past keep_recent) before the cap is crossed — otherwise
-    # compaction would trigger with too few messages to fold and the summarizer
-    # loop would never run. Also needs the same fixed-schema-floor headroom as
-    # check_normal_fold (see its comment) on top of that.
-    window = 18000
-    # keep_recent (6) deliberately larger than force_keep_recent (2): the normal
-    # fold leaves a tail force_fold can still shrink, so the free last resort has
-    # room to engage after the summarizer loop thrashes.
-    comp_cfg = {
-        "reserve_ratio": 0.1,
-        "reserve_min_tokens": 500,
-        "keep_recent_messages": 6,
-        "force_keep_recent_messages": 2,
-    }
+def check_stall_after_fold() -> list[str]:
+    from llm import StreamStalledError
 
-    original_cwd = os.getcwd()
-    tmp = Path(tempfile.mkdtemp(prefix="compaction-e2e-forcefold-"))
-    os.chdir(tmp)
+    def stall():
+        raise StreamStalledError("stream died mid-drain")
+
+    seen: list = []
+    script = [
+        _call("read_file", {"path": "target.py"}),
+        _call("read_file", {"path": "other.py"}, prompt_tokens=_cap()),
+        stall,
+        _final(),
+    ]
+    answer, _client_, err, _target = _run(script, _handover_ok(seen), mode="research")
+    failures = []
+    if answer != FINAL:
+        failures.append(f"turn did not complete after the stall retry: {answer!r}")
+    if len(seen) != 1 or "nothing left to fold" in err:
+        failures.append("the stall retry folded again on the count from before the fold")
+    return failures
+
+
+def check_rejected_request() -> list[str]:
+    from llm import ChatResponse
+
+    seen: list = []
+    script = [
+        _call("read_file", {"path": "target.py"}),
+        _call("read_file", {"path": "other.py"}),
+        _raise_overcap(),
+        lambda: ChatResponse(text=FINAL, tool_calls=[], prompt_tokens=1000),
+    ]
+    answer, client, _err, _target = _run(script, _handover_ok(seen), mode="research")
+    failures = []
+    if len(seen) != 1:
+        failures.append(f"expected 1 hand-over after the rejection, got {len(seen)}")
+    if answer != FINAL:
+        failures.append(f"turn did not complete after the rejection: {answer!r}")
+    retried = client.requests[-1]
+    if [m.get("role") for m in retried][:3] != ["system", "user", "user"] or "TARGET_ONLY_MARKER" in _text(retried):
+        failures.append("the request re-sent after the rejection is not the post-fold layout")
+    return failures
+
+
+def check_nothing_left_to_fold() -> list[str]:
+    seen: list = []
+    script = [
+        _call("read_file", {"path": "target.py"}),
+        _call("read_file", {"path": "other.py"}),
+        _raise_overcap(),
+    ]
+    answer, client, _err, _target = _run(script, _handover_ok(seen), mode="research")
+    failures = []
+    if "token budget" not in str(answer):
+        failures.append(f"expected the over-cap answer, got {answer!r}")
+    if len(seen) != 1:
+        failures.append(f"expected exactly 1 hand-over before giving up, got {len(seen)}")
+    if client.calls > 5:
+        failures.append(f"{client.calls} turn calls — the rejection loop is not bounded")
+    return failures
+
+
+def check_recovery_bound() -> list[str]:
+    import compaction
+    import turn.llm_call as llm_call
+
+    saved = compaction.fold
+    folds = {"n": 0}
+
+    def always_progress(_session, _client):
+        folds["n"] += 1
+        return True
+
+    compaction.fold = always_progress
     try:
-        fixtures = _make_fixtures(tmp, 10)
-        session = Session(str(tmp), "test-model", "You are a test agent.")
-        # Settle to a final answer once compaction has fired, so the turn ends
-        # cleanly right after force_fold rather than re-inflating indefinitely.
-        factory = _inflating_factory(session, fixtures, stop_when_summarized=True)
-        client = _StubClient(
-            [factory],
-            max_calls=40,
-            context_limit=window,
-            summarizer=_useless_summarizer,
-        )
-
-        captured = io.StringIO()
-        with contextlib.redirect_stderr(captured):
-            answer = agent.handle_user_message(
-                ORIGINAL_TASK,
-                session,
-                client,  # pyright: ignore[reportArgumentType]
-                compaction_cfg=comp_cfg,
-                on_delta=None,
-            )
-        stderr_text = captured.getvalue()
-
-        # The turn must terminate with a string (give-up or a clean final answer
-        # after force_fold rescued it) — never a raise or a hang.
-        if not isinstance(answer, str) or not answer.strip():
-            failures.append(f"turn did not return a non-empty string, got {answer!r}")
-        if client.summarizer_calls < 1:
-            failures.append(
-                "the summarizer loop never ran, so the thrash guard was not exercised"
-            )
-        if "force-fold" not in stderr_text:
-            failures.append(
-                "force_fold did not engage (no 'force-fold' telemetry on stderr)"
-            )
+        script = [_call("read_file", {"path": "target.py"}), _raise_overcap()]
+        answer = _run(script, None, mode="research")[0]
     finally:
-        os.chdir(original_cwd)
-        if saved_mode is not None:
-            registry.activate_mode(saved_mode)
+        compaction.fold = saved
+    failures = []
+    if "token budget" not in str(answer):
+        failures.append(f"expected the over-cap answer, got {answer!r}")
+    if folds["n"] != llm_call._FOLD_RECOVERY_LIMIT:
+        failures.append(f"{folds['n']} folds before giving up, expected {llm_call._FOLD_RECOVERY_LIMIT}")
+    return failures
 
+
+def check_handover_failure_falls_back() -> list[str]:
+    import compaction
+
+    def broken(_messages):
+        raise RuntimeError("hand-over backend down")
+
+    script = [
+        _call("read_file", {"path": "target.py"}),
+        _call("read_file", {"path": "other.py"}, prompt_tokens=_cap()),
+        _final(),
+    ]
+    answer, client, err, _target = _run(script, broken, mode="research")
+    failures = []
+    if answer != FINAL:
+        failures.append(f"turn did not complete after a failed hand-over: {answer!r}")
+    if compaction._HANDOVER_FALLBACK not in _text(client.requests[-1]):
+        failures.append("the fallback did not stand in for the failed hand-over")
+    if "hand-over call failed (RuntimeError: hand-over backend down)" not in err:
+        failures.append("the failed hand-over was not reported on stderr")
     return failures
 
 
 def main() -> int:
     all_failures: list[str] = []
     for label, fn in (
-        ("normal-fold", check_normal_fold),
-        ("force-fold", check_force_fold_overflow),
+        ("fold-mid-edit", check_fold_mid_edit),
+        ("folds-again", check_folds_again),
+        ("stall-after-fold", check_stall_after_fold),
+        ("rejected-request", check_rejected_request),
+        ("nothing-left-to-fold", check_nothing_left_to_fold),
+        ("recovery-bound", check_recovery_bound),
+        ("handover-failure-falls-back", check_handover_failure_falls_back),
     ):
         try:
             failures = fn()
         except Exception as exc:  # a raised exception is itself a failure
-            failures = [f"{label} raised {type(exc).__name__}: {exc}"]
+            failures = [f"raised {type(exc).__name__}: {exc}"]
         for f in failures:
             print(f"FAIL [{label}]: {f}", file=sys.stderr)
         all_failures.extend(failures)
-
     if all_failures:
         return 1
     print(
-        "PASS: compaction fires deterministically, splices a digest under cap, "
-        "keeps the task anchor and prunes the tail; the overflow ladder "
-        "force-folds instead of hanging when the summarizer cannot shrink"
+        "PASS: a mid-turn fold hands over everything but the newest round, keeps the "
+        "task and the newest round verbatim, shows post-fold reads, lets the edit land, "
+        "keeps the cached prefix between folds, folds again when full again, recovers "
+        "from a rejection, and is bounded"
     )
     return 0
 

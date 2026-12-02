@@ -79,5 +79,5 @@ run directly and must exit `0` to pass. Two flavours:
 - **End-to-end** checks drive the real turn loop (`agent.handle_user_message`)
   with a scripted stub LLM (see `evals/_stub.py`), so a whole guarantee is
   exercised offline and deterministically. This is how the escalation ladder
-  and the compaction ladder are covered — a live model's verbosity (and thus
+  and mid-turn compaction are covered — a live model's verbosity (and thus
   whether compaction even triggers) is far too variable to gate on.

@@ -3,19 +3,16 @@ from __future__ import annotations
 
 # Escalation ladder above the hard cap. Once the cap starts refusing an
 # identical call, a determined model can re-issue it every round — each a full
-# LLM round-trip that dispatches nothing. Worse, when compaction drops the block
-# error and the tool result from context, the model loses even the feedback that
-# it is stuck (only a fold-surviving steer on the user row remains). After this
+# LLM round-trip that dispatches nothing. After this
 # many consecutive blocked calls with no dispatch in between, the turn is
 # force-finalized (see _blocked_loop_giveup / handle_user_message).
 _BLOCKED_STREAK_CAP = 3
 
-# Fold-surviving steer for a blocked round, worded plainly (small local models
+# Steer for a blocked round, worded plainly (small local models
 # treat bracketed tags as noise) and spelling out that it is an automated
 # harness message, NOT the user's — append_steer already prepends STEER_PREFIX,
-# so this is the body only. It rides the user role, which _prune_messages keeps
-# across a compaction boundary, so the feedback survives even when the block
-# error and tool result behind it are folded away.
+# so this is the body only. It rides the user role, appended after the round's
+# tool results.
 _BLOCKED_ROUND_STEER = (
     "The last tool call was blocked because it has already run {n} times this "
     "turn with identical arguments. If you were re-issuing it because the earlier "
@@ -24,7 +21,7 @@ _BLOCKED_ROUND_STEER = (
     "action, or give your final answer now."
 )
 
-# Fold-surviving reproduce-before-edit steer, same wire-safety and plain-
+# Reproduce-before-edit steer, same wire-safety and plain-
 # language rules as _BLOCKED_ROUND_STEER (append_steer prepends STEER_PREFIX, so
 # this is the body only — no duplicate "not from the user" preamble). Fires on
 # the first relevant file mutation of a turn that has run nothing to observe the
@@ -40,7 +37,7 @@ _REPRO_BEFORE_EDIT_STEER = (
     "into your toolset now — call it directly."
 )
 
-# Fold-surviving no-failure-observed steer, same wire-safety and plain-language
+# No-failure-observed steer, same wire-safety and plain-language
 # rules as the steers above (append_steer prepends STEER_PREFIX, so this is the
 # body only). Fires on the turn's first relevant file mutation when the task
 # reports a failure but every run so far this turn that exercised the project has

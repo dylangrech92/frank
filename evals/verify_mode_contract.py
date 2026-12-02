@@ -31,16 +31,16 @@ b. The terminal exit, through the real turn loop: a REJECTED report does not
 c. The vision path, which touches three separate contracts that a screenshot
    would otherwise break silently:
    - the transcript ON DISK holds an ``image_ref`` path, never base64;
-   - ``_prune_messages`` does not treat a screenshot as a turn boundary (if it
-     did, a verify run would fold away its own evidence chain the moment it
+   - the assembled context does not treat a screenshot as a turn boundary (if
+     it did, a verify run would fold away its own evidence chain the moment it
      looked at anything);
    - ``_prune_images`` keeps only the newest ``MAX_IMAGES`` and degrades the
      rest to a path placeholder;
    - ``llm.to_wire_messages`` strips the ``screenshot`` flag but keeps the
      content parts intact;
    - ``compaction``'s token estimate for an image row is bounded, not
-     proportional to the base64 length (an unbounded estimate would trip the
-     compaction ladder on a context that was never over cap);
+     proportional to the base64 length (an unbounded estimate would discard
+     tool results as oversize on a context that was never over cap);
    - an unreadable image path produces an explicit "NOT attached" message
      rather than a crash or a silent gap.
 
@@ -389,7 +389,7 @@ def check_screenshot_transcript_and_context() -> list[str]:
 
         # The boundary scan: the screenshot must NOT be read as a turn start,
         # or the in-flight turn's own scaffolding folds away behind it.
-        pruned = session_context._prune_messages(list(session._messages))
+        pruned = session_context.assemble_context(session, [])
         if not any(
             m.get("role") == "user" and m.get("content") == "verify the dashboard"
             for m in pruned
@@ -486,8 +486,8 @@ def check_screenshot_transcript_and_context() -> list[str]:
             )
 
         # The token estimate must be bounded by the image constant, not by the
-        # length of the base64 payload: a proportional estimate would trip the
-        # compaction ladder on a context that was never over cap.
+        # length of the base64 payload: a proportional estimate would discard
+        # tool results as oversize on a context that was never over cap.
         big = "data:image/png;base64," + base64.b64encode(b"\x00" * 200_000).decode("ascii")
         big_row = {
             "role": "user",

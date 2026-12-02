@@ -230,7 +230,7 @@ def _blocked_loop_giveup(
 
     The escalation ladder above the repeat-call hard cap: once the harness has
     refused ``_BLOCKED_STREAK_CAP`` identical calls in a row with no dispatch in
-    between (the model ignored both the block error and the fold-surviving steer),
+    between (the model ignored both the block error and the blocked-round steer),
     further chat rounds only burn a full LLM round-trip per blocked call. This
     ends the turn instead — mirroring ``_over_cap_giveup``: records a truthful
     synthesized answer as the turn's final answer (transcript,

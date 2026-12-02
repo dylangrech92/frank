@@ -1,18 +1,14 @@
 """In-turn steers must not collapse the turn's own scaffolding.
 
-``_prune_messages`` shapes the sent view: it keeps the in-flight turn verbatim and
-collapses every completed prior turn to ``[user, final answer]``. The in-flight
-boundary is the LAST user-role row. But harness steers ride the ``user`` role
-(``append_steer``, flagged ``steer: True``) — so a mid-turn steer used to move the
-boundary forward, folding ALL of the turn's real work BEFORE the steer (the
-assistant ``tool_calls`` rows, their tool results, observed outputs) into the
-completed-slice collapse. The model lost the record of its own work mid-task and
-re-read files it already read; the loop-guard then blocked the repeats and the
-blocked steer wiped the scaffolding again — a spiral into force-finalize.
-
-The fix anchors the boundary on the last REAL user row (``role == "user"`` without
-the ``steer`` flag). Steers stay embedded in intact scaffolding, in order. This
-script asserts three things:
+The assembled context keeps the in-flight turn verbatim and collapses every
+completed prior turn to ``[user, final answer]``. The in-flight boundary is the
+last REAL user row. Harness steers ride the ``user`` role (``append_steer``,
+flagged ``steer: True``), so a boundary scan that read a steer as a turn start
+would fold ALL of the turn's real work before the steer (the assistant
+``tool_calls`` rows, their tool results) into the collapse. The model lost the
+record of its own work mid-task and re-read files it already read; the loop
+guard then blocked the repeats and the blocked steer wiped the scaffolding
+again — a spiral into force-finalize. This script asserts two things:
 
 a. End-to-end through the real ``agent.handle_user_message`` (stub LLM, no
    network): an edit with no prior verification run (write_file — the
@@ -22,14 +18,10 @@ a. End-to-end through the real ``agent.handle_user_message`` (stub LLM, no
    result (the steer did not collapse pre-steer scaffolding), and the repro steer
    row sits AFTER that scaffolding.
 
-b. Direct ``_prune_messages`` drive: a list whose only in-turn steer sits amid
-   real scaffolding keeps EVERY row (boundary anchored at the real user); and a
-   two-turn list still collapses the completed turn to ``[user, final answer]``
-   exactly as before, keeping the in-flight turn verbatim.
-
-c. A post-compaction tail — NO real user, but a steer row plus tool scaffolding —
-   fully collapses (scaffolding dropped) while the steer row rides through (the
-   fold-survival property).
+b. Direct ``assemble_context`` drive: a turn whose only steer sits amid real
+   scaffolding is sent with EVERY row (boundary anchored at the real user); and
+   a two-turn history still collapses the completed turn to ``[user, final
+   answer]`` while the in-flight turn is sent verbatim.
 
 Exits 0 on success, prints ``FAIL: <reason>`` to stderr and exits 1 otherwise.
 Runs with the repo root on ``sys.path`` (evals/run.py inserts it before exec'ing
@@ -186,10 +178,21 @@ def check_e2e_scaffolding_survives() -> list[str]:
     return failures
 
 
+def _sent(messages: list[dict]) -> list[dict]:
+    """The messages ``assemble_context`` sends after the system prompt, for an unfolded session."""
+    from types import SimpleNamespace
+
+    from session_context import assemble_context
+
+    session = SimpleNamespace(
+        system_prompt="sys", _summary=None, _summary_covers=0,
+        _handover=None, _handover_covers=0, _messages=messages, _image_refs=[],
+    )
+    return assemble_context(session, [])[1:]
+
+
 def check_prune_keeps_in_turn_steer() -> list[str]:
     """b. In-turn steer keeps all rows; a completed turn still collapses as before."""
-    from session_context import _prune_messages
-
     failures: list[str] = []
 
     # A single in-flight turn: a real user, then write_file scaffolding, a
@@ -217,7 +220,7 @@ def check_prune_keeps_in_turn_steer() -> list[str]:
         },
         {"role": "tool", "tool_call_id": "c2", "name": "read_file", "content": "x = 1"},
     ]
-    pruned = _prune_messages(in_turn)
+    pruned = _sent(in_turn)
     if pruned != in_turn:
         failures.append(
             "an in-flight turn carrying a mid-turn steer lost rows: expected all "
@@ -258,7 +261,7 @@ def check_prune_keeps_in_turn_steer() -> list[str]:
         two_turn[5],
         two_turn[6],
     ]
-    pruned2 = _prune_messages(two_turn)
+    pruned2 = _sent(two_turn)
     if pruned2 != expected:
         failures.append(
             "completed-turn collapse regressed: expected the first turn folded to "
@@ -269,52 +272,11 @@ def check_prune_keeps_in_turn_steer() -> list[str]:
     return failures
 
 
-def check_post_compaction_tail_folds_steer_survives() -> list[str]:
-    """c. A tail with no real user collapses; the steer rides through."""
-    from session_context import _prune_messages
-
-    failures: list[str] = []
-
-    # Post-compaction tail: the originating user request sits behind the
-    # watermark (re-injected as the task anchor by assemble_context), so this
-    # slice has NO real user — only a steer plus tool scaffolding. The whole
-    # slice must collapse (scaffolding dropped) while the steer row survives.
-    steer_row = {"role": "user", "content": "[harness] you were blocked", "steer": True}
-    tail = [
-        {
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                {"id": "e1", "type": "function",
-                 "function": {"name": "read_file", "arguments": "{}"}}
-            ],
-        },
-        {"role": "tool", "tool_call_id": "e1", "name": "read_file", "content": "BIG FILE"},
-        steer_row,
-        {"role": "assistant", "content": "Progress so far."},
-    ]
-    pruned = _prune_messages(tail)
-
-    if any(m.get("role") == "tool" for m in pruned):
-        failures.append("a tool result survived the compaction boundary in a no-real-user tail")
-    if any("tool_calls" in m for m in pruned):
-        failures.append("a tool_calls row survived the compaction boundary in a no-real-user tail")
-    if steer_row not in pruned:
-        failures.append("the steer row did not survive the compaction fold (fold-survival broken)")
-    if not any(
-        m.get("role") == "assistant" and m.get("content") == "Progress so far." for m in pruned
-    ):
-        failures.append("the retained final assistant answer was dropped from the tail")
-
-    return failures
-
-
 def main() -> int:
     all_failures: list[str] = []
     for label, fn in (
         ("e2e-scaffolding-survives", check_e2e_scaffolding_survives),
         ("prune-keeps-in-turn-steer", check_prune_keeps_in_turn_steer),
-        ("post-compaction-tail", check_post_compaction_tail_folds_steer_survives),
     ):
         try:
             failures = fn()
@@ -328,8 +290,7 @@ def main() -> int:
         return 1
     print(
         "PASS: a mid-turn steer never moves the in-flight boundary — pre-steer "
-        "scaffolding survives verbatim, completed turns still collapse, and a "
-        "post-compaction tail folds while the steer rides through"
+        "scaffolding survives verbatim and completed turns still collapse"
     )
     return 0
 

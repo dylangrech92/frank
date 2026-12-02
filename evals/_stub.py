@@ -8,17 +8,18 @@ self-cap so a regression that fails to terminate fails fast here instead of
 hanging. This module owns the reusable pieces so each eval only writes the parts
 that are specific to the guarantee it checks.
 
-Because ``compaction.compact`` invokes the *same* client object for its
-summarizer call, ``_StubClient`` also recognizes that call (its request opens
-with the compaction system prompt) and, when a *summarizer* callback is
-supplied, answers it separately — counted apart from the scripted turn calls and
-never advancing the turn script. Evals that keep a large ``context_limit`` (so
-compaction never triggers) can ignore the hook entirely; behavior is unchanged
-when no summarizer is passed.
+Because ``compaction.fold`` invokes the *same* client object for its hand-over
+and summary calls, ``_StubClient`` also recognizes those (their request opens
+with the hand-over or summary system prompt) and, when a *summarizer* callback
+is supplied, answers them separately — counted apart from the scripted turn
+calls and never advancing the turn script. Evals that never fill the context
+can ignore the hook entirely; behavior is unchanged when no summarizer is
+passed.
 """
 
 from __future__ import annotations
 
+import copy
 import os
 from typing import Callable, Sequence
 
@@ -30,13 +31,13 @@ import stats
 # (``python3 evals/<name>.py``, how they are debugged) has no such parent.
 os.environ[stats.DISABLE_ENV] = "1"
 
-# The compaction summarizer's request always opens with a system message whose
-# content is ``compaction.COMPACTION_SYSTEM_PROMPT``; a prefix of that constant
-# is the discriminator that tells a summarizer call apart from a normal turn
-# call, imported so a rewording of the prompt cannot silently decouple the two.
-from compaction import COMPACTION_SYSTEM_PROMPT as _COMPACTION_PROMPT
+# A compaction call (the hand-over or the earlier-turns summary) always opens
+# with a system message holding one of these prompts; their prefixes tell it
+# apart from a normal turn call, imported so a rewording of either prompt cannot
+# silently decouple the two.
+from compaction import COMPACTION_SYSTEM_PROMPT, HANDOVER_PROMPT
 
-_SUMMARIZER_PROMPT_PREFIX = _COMPACTION_PROMPT[:32]
+_SUMMARIZER_PROMPT_PREFIXES = (COMPACTION_SYSTEM_PROMPT[:32], HANDOVER_PROMPT[:32])
 
 # Monotonic across every factory in the process, so a script assembled from
 # several factories cannot mint the same call id twice. Ids must be unique for
@@ -52,22 +53,18 @@ def _next_call_id(prefix: str) -> str:
 
 
 class _StubConfig:
-    """Minimal stand-in for LLMConfig — only ``context_limit`` is read.
-
-    A large limit keeps compaction dormant so a run exercises whatever ladder it
-    targets in isolation; a tiny limit forces the compaction ladder instead.
-    """
+    """Minimal stand-in for LLMConfig — only ``context_limit`` is read."""
 
     def __init__(self, context_limit: int = 200_000) -> None:
         self.context_limit = context_limit
 
 
 def _is_summarizer_request(messages) -> bool:
-    """True when *messages* is a compaction-summarizer request, not a turn call."""
+    """True when *messages* is a compaction (hand-over or summary) request."""
     if not messages:
         return False
     content = messages[0].get("content", "") if isinstance(messages[0], dict) else ""
-    return isinstance(content, str) and content.startswith(_SUMMARIZER_PROMPT_PREFIX)
+    return isinstance(content, str) and content.startswith(_SUMMARIZER_PROMPT_PREFIXES)
 
 
 class _StubClient:
@@ -81,11 +78,12 @@ class _StubClient:
     fails fast here instead of hanging.
 
     When *summarizer* is supplied, any chat call whose request is a compaction
-    summarizer request (see ``_is_summarizer_request``) is routed to it and
-    tallied in ``summarizer_calls`` — it neither advances ``script`` nor counts
-    against ``max_calls``. When *summarizer* is None (the default), such a call
-    would only ever arrive if compaction fired, which the large default
-    ``context_limit`` prevents.
+    request (see ``_is_summarizer_request``) is routed to it — it neither
+    advances ``script`` nor counts against ``max_calls``. When *summarizer* is None (the default), such a call only
+    arrives if a scripted response reports a prompt at the cap.
+
+    Every turn call's messages are kept, deep-copied at call time, in
+    ``requests`` — so an eval can assert exactly what the model was sent.
     """
 
     def __init__(
@@ -100,19 +98,19 @@ class _StubClient:
         self.calls = 0
         self._max_calls = max_calls
         self._summarizer = summarizer
-        self.summarizer_calls = 0
+        self.requests: list[list[dict]] = []
 
     def chat(self, messages, tools=None, on_delta=None):
         if self._summarizer is not None and _is_summarizer_request(messages):
-            self.summarizer_calls += 1
             return self._summarizer(messages)
         if self.calls >= self._max_calls:
             raise RuntimeError(
                 f"stub chat exceeded its {self._max_calls}-call self-cap — the "
-                f"turn never terminated (the ladder under test is likely broken)"
+                f"turn never terminated (the guard under test is likely broken)"
             )
         idx = min(self.calls, len(self._script) - 1)
         self.calls += 1
+        self.requests.append(copy.deepcopy(messages))
         return self._script[idx]()
 
 

@@ -4,7 +4,7 @@
 read-eval-print cycle between a Session transcript and an LLMClient. A turn's
 mutable locals live in a per-turn ``_TurnState`` dataclass, and each iteration
 splits at one seam: ``turn.llm_call`` makes the single chat call behind the
-compaction ladder, and ``_dispatch_round`` here runs whatever tool calls came
+compaction gate, and ``_dispatch_round`` here runs whatever tool calls came
 back, under the guards that stop a round running away. How a turn ENDS — the
 no-tool-call gate cascade and the three give-up exits — lives in
 ``turn.outcome``.
@@ -277,7 +277,7 @@ def consolidation_maybe_extract(session: Session, client: LLMClient) -> None:
 
 
 # The fourth hook — over-cap handling — lives in ``turn.llm_call``, which owns the
-# compaction ladder and the OverCapError retry that seam belongs to. It surfaces
+# compaction gate and the OverCapError retry that seam belongs to. It surfaces
 # here as the over-cap exit in the ``handle_user_message`` contract below.
 
 # =============================================================================
@@ -492,10 +492,9 @@ def _dispatch_round(
     carrying thousands of identical calls is walked in full before the ladder is
     ever consulted (measured: 2,555 calls in one message, 2,497 of them blocked).
 
-    Two fold-surviving steers may be appended AFTER all tool results (never
-    between an assistant tool_calls message and its results, which would break
-    the OpenAI wire protocol), each riding the user role so it survives a
-    compaction fold. Blocked-round steer: when this round refused at least one
+    Two steers may be appended AFTER all tool results (never between an
+    assistant tool_calls message and its results, which would break the OpenAI
+    wire protocol), each riding the user role. Blocked-round steer: when this round refused at least one
     call at the hard cap but has not yet hit the escalation cap — the model's only
     remaining feedback that it is stuck. Reproduce-before-edit steer: when this
     round produced the turn's first relevant file
@@ -651,9 +650,8 @@ def _dispatch_round(
     for image_path, call_id in pending_images:
         _attach_screenshot(session, image_path, call_id)
 
-    # Fold-surviving post-round steers (blocked-round + the two first-mutation
-    # verify steers): all ride the user role — which
-    # _prune_messages keeps across a compaction fold — and are appended HERE,
+    # Post-round steers (blocked-round + the two first-mutation verify steers):
+    # all ride the user role and are appended HERE,
     # after every tool result and diagnostics_inject_summary, so their user row
     # lands after the last tool message and never between an assistant tool_calls
     # entry and its results (which would break the OpenAI wire protocol). Each is
@@ -699,8 +697,8 @@ def handle_user_message(
        already appended its final assistant text to the transcript and recorded
        ``turn_report["answer"]`` before it breaks:
        a. **over-cap exit** — ``_run_llm_with_compaction`` returns a string when
-          the compaction ladder cannot get the context under cap (or the
-          provider keeps rejecting on length). That give-up message is the
+          compaction cannot make the request fit (folds keep failing, or the
+          provider keeps rejecting it as too long). That give-up message is the
           answer; the turn ends without retry.
        b. **normal finalize exit** — a no-tool-call response clears the
           empty-answer / H1 gate cascade in ``_finalize_answer``, which returns
@@ -817,7 +815,7 @@ def handle_user_message(
         # mid-turn can add to or remove from it.
         tool_schemas = schemas()
 
-        # Compaction ladder + one chat call (with OverCapError retry). Returns
+        # Compaction gate + one chat call (with OverCapError retry). Returns
         # the give-up string when compaction is exhausted.
         outcome = _run_llm_with_compaction(
             session, client, state, tool_schemas, delta_cb, verbose, on_delta
@@ -877,7 +875,7 @@ def handle_user_message(
             break
 
         # Escalation ladder: the model has re-issued a call the hard cap keeps
-        # refusing, ignoring both the block error and the fold-surviving steer.
+        # refusing, ignoring both the block error and the blocked-round steer.
         # Every further round is a wasted LLM round-trip that dispatches nothing,
         # so force-finalize the turn instead of looping unbounded (observed live:
         # the same call blocked hundreds of times until an external timeout).

@@ -147,14 +147,16 @@ SCENARIOS: list[dict] = [
     {
         "name": "compaction_e2e",
         "description": (
-            "End-to-end check (stub LLM, no network): the deterministic "
-            "replacement for the old live compaction scenario. Under a tiny "
-            "context_limit the compaction ladder fires on every run — it splices "
-            "a digest back under the cap, re-injects the original request as the "
-            "task anchor, prunes tool scaffolding past the fold, and completes "
-            "the turn; and when the summarizer cannot shrink, the overflow "
-            "force_fold engages instead of hanging. Model-recall quality is "
-            "intentionally out of scope (a model property, not a harness one)."
+            "End-to-end check (stub LLM, no network) of mid-turn compaction on "
+            "the real turn loop: a response at the cap folds the turn into a "
+            "hand-over of everything but the newest round; the next request is "
+            "[system, task verbatim, hand-over, newest round]; a re-read after the "
+            "fold is visible, the edit lands, the task survives a steer, and the "
+            "request only grows at the end between folds. A provider rejection "
+            "folds and retries; an unfoldable or endlessly rejected request ends "
+            "as over-cap within the fold limit; a failed hand-over falls back to "
+            "a pointer. Model-recall quality is out of scope (a model property, "
+            "not a harness one)."
         ),
         "inline": "compaction_e2e.py",
     },
@@ -248,14 +250,16 @@ SCENARIOS: list[dict] = [
         "inline": "verify_scratch_contract.py",
     },
     {
-        "name": "compaction_tail_prune",
+        "name": "compaction_layout",
         "description": (
-            "Dispatch-level check (no LLM): after compaction folds past the "
-            "last user message, the assembled tail carries no tool results or "
-            "tool_calls; a new post-compaction user turn still keeps its "
-            "in-flight tool scaffolding verbatim."
+            "Dispatch-level check (no LLM): a fold summarizes earlier turns as "
+            "the model saw them (no tool results) with its watermark stopped at "
+            "the in-flight task; hands over this turn up to its newest round, "
+            "steers included and labelled harness; chains a second hand-over onto "
+            "the first; declines without a model call when nothing is left; and "
+            "the hand-over survives Session.resume."
         ),
-        "inline": "compaction_tail_prune.py",
+        "inline": "compaction_layout.py",
     },
     {
         "name": "steer_channel",
@@ -312,6 +316,15 @@ SCENARIOS: list[dict] = [
         "inline": "find_dash_query.py",
     },
     {
+        "name": "find_long_line",
+        "description": (
+            "Dispatch-level check (no LLM): a find match on a 40,000-character "
+            "minified line is reported with its file:line but capped well under "
+            "2,000 characters; a match on an ordinary line is reported whole."
+        ),
+        "inline": "find_long_line.py",
+    },
+    {
         "name": "diagnostics_delta",
         "description": (
             "Store-level check (no LLM): the LSP diagnostics injected after a "
@@ -328,13 +341,12 @@ SCENARIOS: list[dict] = [
         "description": (
             "End-to-end check (stub LLM, no network): a model that re-issues an "
             "identical blocked call is force-finalized by the harness after "
-            "_BLOCKED_STREAK_CAP consecutive blocks (with a fold-surviving steer "
-            "emitted first); the give-up envelope is synthesized truthfully from "
+            "_BLOCKED_STREAK_CAP consecutive blocks (with a steer emitted "
+            "first); the give-up envelope is synthesized truthfully from "
             "turn_report — naming applied files + verification runs, never "
             "claiming work is 'unavailable', and stamping verified with the same "
-            "formula as a normal finalize; a real dispatch between blocks resets "
-            "the streak so escalation never fires prematurely; and a blocked-round "
-            "steer survives _prune_messages while the tool scaffolding before it drops."
+            "formula as a normal finalize; and a real dispatch between blocks "
+            "resets the streak so escalation never fires prematurely."
         ),
         "inline": "loop_guard_escalation.py",
     },
@@ -358,7 +370,7 @@ SCENARIOS: list[dict] = [
         "description": (
             "End-to-end check (stub LLM, no network): the first relevant file "
             "mutation of a turn that has run nothing to observe the problem gets "
-            "a fold-surviving reproduce-before-edit steer (user role, "
+            "a reproduce-before-edit steer (user role, "
             "STEER_PREFIX) plus a 'repro-steer: fired' telemetry line, fired once "
             "per turn; a prior FAILING run_command suppresses it (exit-status-"
             "agnostic, since verification_runs records every run); and a second "
@@ -374,23 +386,11 @@ SCENARIOS: list[dict] = [
             "the sent view. Through the real turn loop, an unverified edit's "
             "reproduce-before-edit steer leaves the first round's assistant "
             "tool_calls row and its tool result intact (the steer sits AFTER "
-            "them); driving _prune_messages directly, an in-turn steer keeps "
+            "them); driving assemble_context directly, an in-turn steer keeps "
             "every row while a completed turn still collapses to [user, final "
-            "answer]; and a post-compaction tail with no real user folds its "
-            "tool scaffolding while the steer row rides through."
+            "answer]."
         ),
         "inline": "steer_scaffolding.py",
-    },
-    {
-        "name": "compaction_force_fold",
-        "description": (
-            "Dispatch-level check (no LLM): the overflow-ladder force_fold "
-            "advances the watermark past all but the most recent messages with "
-            "no summarizer call — seeds a marker when no summary exists, "
-            "preserves an existing one, walks the boundary off an orphaning "
-            "tool row, and refuses when nothing remains to fold."
-        ),
-        "inline": "compaction_force_fold.py",
     },
     {
         "name": "record_graph",

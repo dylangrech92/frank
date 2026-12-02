@@ -14,7 +14,7 @@ The escalation ladder adds two things this script exercises against the *real* p
        non-empty string that names the harness / repeated-and-blocked cause, that
        the total number of stub chat calls stays within
        ``_REPEAT_CALL_CAP + _BLOCKED_STREAK_CAP + 2``, that at least one
-       fold-surviving steer row (user role, STEER_PREFIX / steer flag) was
+       steer row (user role, STEER_PREFIX / steer flag) was
        emitted this turn, that ``turn_report["answer"]`` equals the returned
        give-up text, and that the end-of-turn consolidation hook fired
        exactly once even on this force-finalized path — so the real work the
@@ -36,13 +36,6 @@ The escalation ladder adds two things this script exercises against the *real* p
        fires exactly once on this normal finalize path — guarding against a
        double-enqueue after the hook moved out of ``_finalize_answer`` into the
        single choke point.
-
-    C. Fold-survival — a message slice with no plain user row but a steer user-row
-       ahead of assistant(tool_calls)+tool scaffolding, run through
-       ``session._prune_messages``, keeps the steer row (it rides the user role,
-       so everything from the steer onward is the in-flight turn) while the tool
-       scaffolding *before* it is dropped. This is why the blocked-round steer
-       survives a compaction fold when the block error behind it does not.
 
 Exits 0 on success, 1 on any assertion failure or unexpected exception. Runs
 with the repo root on ``sys.path`` (evals/run.py inserts it before exec'ing this
@@ -129,7 +122,7 @@ def check_escalation() -> list[str]:
             and (m.get("steer") or str(m.get("content", "")).startswith(STEER_PREFIX))
         ]
         if not steer_rows:
-            failures.append("no fold-surviving steer row was emitted this turn")
+            failures.append("no steer row was emitted this turn")
 
         if session.turn_report.get("answer") != answer:
             failures.append(
@@ -394,55 +387,6 @@ def check_reset_no_premature_escalation() -> list[str]:
     return failures
 
 
-def check_fold_survival() -> list[str]:
-    """C. A steer user-row survives _prune_messages; tool scaffolding before it drops."""
-    from session import STEER_PREFIX
-    from session_context import _prune_messages
-
-    failures: list[str] = []
-
-    steer_content = STEER_PREFIX + "The last tool call was blocked."
-    slice_ = [
-        {
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                {"id": "c1", "type": "function",
-                 "function": {"name": "list_files", "arguments": "{}"}}
-            ],
-        },
-        {"role": "tool", "tool_call_id": "c1", "name": "list_files",
-         "content": "BLOCKED RESULT"},
-        {"role": "user", "content": steer_content, "steer": True},
-        {
-            "role": "assistant",
-            "content": "",
-            "tool_calls": [
-                {"id": "c2", "type": "function",
-                 "function": {"name": "list_files", "arguments": "{}"}}
-            ],
-        },
-        {"role": "tool", "tool_call_id": "c2", "name": "list_files",
-         "content": "BLOCKED RESULT AGAIN"},
-    ]
-    pruned = _prune_messages(slice_)
-
-    kept_steer = next((m for m in pruned if m.get("steer")), None)
-    if kept_steer is None:
-        failures.append("the steer row did not survive _prune_messages")
-    elif str(kept_steer.get("content", "")) != steer_content:
-        failures.append(
-            f"the surviving steer content was altered: {kept_steer.get('content')!r}"
-        )
-
-    # The tool scaffolding that sat BEFORE the steer (completed prior turns) must
-    # have been collapsed away — its result content must not appear.
-    if any("BLOCKED RESULT" == str(m.get("content", "")) for m in pruned):
-        failures.append("pre-steer tool scaffolding leaked past the prune")
-
-    return failures
-
-
 def main() -> int:
     all_failures: list[str] = []
     for label, fn in (
@@ -452,7 +396,6 @@ def main() -> int:
         ("giveup-no-work", check_giveup_no_work),
         ("verified-tristate", check_verified_tristate_contract),
         ("reset", check_reset_no_premature_escalation),
-        ("fold-survival", check_fold_survival),
     ):
         try:
             failures = fn()
@@ -467,7 +410,7 @@ def main() -> int:
     print(
         "PASS: escalation force-finalizes a blocked loop with a truthful give-up "
         "envelope (files + runs + verified stamped from turn_report); a dispatch "
-        "resets the streak; the blocked-round steer survives _prune_messages"
+        "resets the streak"
     )
     return 0
 

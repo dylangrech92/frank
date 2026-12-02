@@ -62,20 +62,21 @@ def _parse_frontmatter(text: str) -> tuple[Dict[str, str], str]:
 
 def _load_transcript(
     path: Path,
-) -> tuple[List[Dict[str, Any]], str | None, int, datetime, int | None]:
+) -> tuple[List[Dict[str, Any]], str | None, int, str | None, int, datetime, int | None]:
     """Load a persisted transcript file for resuming a session.
 
     Supports both the original body schema (a bare JSON array of messages) and
     the additive schema (a JSON object with ``messages``, ``summary``,
-    ``summary_covers`` and ``episodic_watermark`` keys), so old transcripts
+    ``summary_covers``, ``handover``, ``handover_covers`` and
+    ``episodic_watermark`` keys), so old transcripts
     written before compaction state was persisted still load correctly.
 
     Args:
         path: Path to the ``<session_id>.json`` transcript file.
 
     Returns:
-        A tuple of (messages, summary or None, summary_covers,
-        created_at, episodic_watermark or None). ``episodic_watermark`` is
+        A tuple of (messages, summary or None, summary_covers, handover or
+        None, handover_covers, created_at, episodic_watermark or None). ``episodic_watermark`` is
         ``None`` for legacy bare-array transcripts, signalling the caller
         should seed it to ``len(messages)`` rather than 0.
 
@@ -96,11 +97,15 @@ def _load_transcript(
         messages: List[Dict[str, Any]] = body
         summary: str | None = None
         summary_covers = 0
+        handover: str | None = None
+        handover_covers = 0
         episodic_watermark = None
     elif isinstance(body, dict) and isinstance(body.get("messages"), list):
         messages = body["messages"]
         summary = body.get("summary")
         summary_covers = body.get("summary_covers", 0)
+        handover = body.get("handover")
+        handover_covers = body.get("handover_covers", 0)
         episodic_watermark = body.get("episodic_watermark", 0)
     else:
         raise ValueError(
@@ -119,7 +124,7 @@ def _load_transcript(
     else:
         created_at = datetime.now(timezone.utc)
 
-    return messages, summary, summary_covers, created_at, episodic_watermark
+    return messages, summary, summary_covers, handover, handover_covers, created_at, episodic_watermark
 
 
 def list_sessions(project_root: str | Path) -> List[tuple[str, int | None]]:
@@ -169,6 +174,8 @@ def _write_transcript(
     messages: List[Dict[str, Any]],
     summary: str | None,
     summary_covers: int,
+    handover: str | None,
+    handover_covers: int,
     episodic_watermark: int,
 ) -> None:
     """Write a transcript file: YAML frontmatter, then the JSON body.
@@ -191,6 +198,8 @@ def _write_transcript(
         messages: Full OpenAI-format message list forming the body.
         summary: Compaction summary, or None when the session has none.
         summary_covers: How many leading messages ``summary`` covers.
+        handover: The in-flight turn's hand-over, or None when none was taken.
+        handover_covers: Index of the first message shown after ``handover``.
         episodic_watermark: Row count already handed to the episodic encoder.
     """
     lines = [
@@ -206,6 +215,9 @@ def _write_transcript(
     if summary:
         body_obj["summary"] = summary
         body_obj["summary_covers"] = summary_covers
+    if handover:
+        body_obj["handover"] = handover
+        body_obj["handover_covers"] = handover_covers
     if episodic_watermark:
         body_obj["episodic_watermark"] = episodic_watermark
 

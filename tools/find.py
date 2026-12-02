@@ -114,7 +114,12 @@ class Find(Tool):
             return rg_error  # type: ignore[return-value]
 
         # Build the search pattern and rg arguments
-        rg_args: list[str] = [rg, '--line-number', '--no-heading']
+        # A matching line is cut at 500 columns (rg marks the cut): one hit in a
+        # minified bundle is otherwise a single line tens of thousands of
+        # characters long, and two such hits filled half a context window.
+        rg_args: list[str] = [
+            rg, '--line-number', '--no-heading', '--max-columns', '500', '--max-columns-preview',
+        ]
 
         # -e keeps the pattern out of rg's flag parser: a query that starts with
         # a dash ("--no-cache", "-Wall") is a search term, not a flag.

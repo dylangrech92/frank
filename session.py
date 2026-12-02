@@ -134,6 +134,9 @@ class Session:
         messages: When resuming, the prior message list to seed the transcript with.
         summary: When resuming, a previously persisted compaction summary, if any.
         summary_covers: When resuming, how many leading messages ``summary`` covers.
+        handover: When resuming, the persisted hand-over of the last folded turn.
+        handover_covers: When resuming, the index of the first message shown
+            after ``handover``.
         created_at: When resuming, the original creation timestamp to preserve.
         episodic_watermark: When resuming, the row count already handed to the
             episodic encoder, so a resumed session does not re-mine old history.
@@ -153,6 +156,8 @@ class Session:
         messages: List[Dict[str, Any]] | None = None,
         summary: str | None = None,
         summary_covers: int = 0,
+        handover: str | None = None,
+        handover_covers: int = 0,
         created_at: datetime | None = None,
         episodic_watermark: int = 0,
     ) -> None:
@@ -186,28 +191,26 @@ class Session:
             self.transcript_path.suffix + ".lock"
         )
 
-        # Compaction watermark: when a summary is set, the first ``_summary_covers``
-        # entries of ``_messages`` are replaced by ``_summary`` in the ASSEMBLED
-        # view only. The on-disk transcript (_messages) always stays full-fidelity.
+        # Compaction state, applied to the ASSEMBLED view only; the on-disk
+        # transcript (_messages) always stays full-fidelity. ``_summary`` replaces
+        # the earlier turns before ``_summary_covers`` (never past the in-flight
+        # turn's task). ``_handover`` replaces the in-flight turn's own work from
+        # its task up to ``_handover_covers``; it applies only while that turn is
+        # the in-flight one (see ``session_context.assemble_context``).
         self._summary: str | None = summary
         self._summary_covers: int = summary_covers
+        self._handover: str | None = handover
+        self._handover_covers: int = handover_covers
 
         # Episodic-extraction watermark: row count already handed to the encoder.
         # Persisted so a resumed session does not re-mine already-mined history.
         self.episodic_watermark: int = episodic_watermark
 
-        # S2 — usage-driven compaction trigger state (in-memory only; not
-        # persisted, since it is re-derived from the next real response).
-        # ``last_prompt_tokens`` is the real ``prompt_tokens`` usage reported by
-        # the most recent provider response, or None until one arrives.
-        # ``last_prompt_context_len`` is the length of the assembled context
-        # list that request was built from, so callers can estimate only what
-        # has been appended since (that response's own text plus any new tool
-        # results) instead of re-estimating the whole transcript. Reset to
-        # None by the caller whenever compaction reshapes the assembled
-        # context, since the recorded length no longer lines up.
+        # The compaction gate's input (in-memory only): the real ``prompt_tokens``
+        # the most recent provider response reported, or None until one arrives.
+        # Reset to None by a fold, which makes the old figure stale; the next
+        # response re-arms the gate with a fresh one.
         self.last_prompt_tokens: int | None = None
-        self.last_prompt_context_len: int = 0
         # Per-turn execution report (files changed, verification runs, gate
         # outcome, usage) written by the agent loop at the start of every
         # turn; consumed by one-shot ``--json`` mode to build the S4 result
@@ -271,7 +274,10 @@ class Session:
                 f"Available sessions: {available_str}"
             )
 
-        messages, summary, summary_covers, created_at, episodic_watermark = _load_transcript(path)
+        (
+            messages, summary, summary_covers, handover, handover_covers,
+            created_at, episodic_watermark,
+        ) = _load_transcript(path)
         if episodic_watermark is None:
             # Legacy transcript with no persisted watermark: skip re-mining old history.
             episodic_watermark = len(messages)
@@ -284,6 +290,8 @@ class Session:
             messages=messages,
             summary=summary,
             summary_covers=summary_covers,
+            handover=handover,
+            handover_covers=handover_covers,
             created_at=created_at,
             episodic_watermark=episodic_watermark,
         )
@@ -451,11 +459,11 @@ class Session:
         self._messages[-1]["content"] = existing + "\n" + extra_text
         self._persist()
 
-    def set_summary(self, summary_text: str, covers_count: int) -> None:
+    def set_summary(self, summary_text: str | None, covers_count: int) -> None:
         """Install a compaction summary covering the first *covers_count* messages.
 
-        Affects the assembled view only — the on-disk transcript is never
-        rewritten, so nothing is persisted here.
+        Affects the assembled view only; the messages themselves are never
+        rewritten. Saved with the transcript on the next append.
 
         Args:
             summary_text: The six-section summary of the covered messages.
@@ -464,6 +472,20 @@ class Session:
         """
         self._summary = summary_text
         self._summary_covers = covers_count
+
+    def set_handover(self, handover_text: str, covers_count: int) -> None:
+        """Install the in-flight turn's hand-over, shown in place of its work.
+
+        Messages after the task and before *covers_count* are replaced by
+        *handover_text* in the assembled view; the messages themselves are never
+        rewritten. Saved with the transcript on the next append.
+
+        Args:
+            handover_text: The hand-over the model wrote for itself.
+            covers_count: Index of the first message shown after the hand-over.
+        """
+        self._handover = handover_text
+        self._handover_covers = covers_count
 
     def set_episodic_watermark(self, count: int) -> None:
         """Persist the episodic-extraction watermark (row count already mined).
@@ -481,10 +503,10 @@ class Session:
     def assemble_context(self) -> List[Dict[str, str]]:
         """Return the list of message dicts to send to the LLM.
 
-        The shaping — provider blocks, the summary header, the folded task
-        anchor and the pruned tail — lives in ``session_context``, beside the
-        pruning it already owned. This method supplies the state and the
-        provider registry; that module decides what the model actually sees.
+        The shaping — provider blocks, the summary, the collapsed earlier
+        turns, the task and the hand-over — lives in ``session_context``. This
+        method supplies the state and the provider registry; that module
+        decides what the model actually sees.
         """
         return session_context.assemble_context(self, CONTEXT_PROVIDERS)
 
@@ -538,6 +560,8 @@ class Session:
             messages=self._transcript_messages(),
             summary=self._summary,
             summary_covers=self._summary_covers,
+            handover=self._handover,
+            handover_covers=self._handover_covers,
             episodic_watermark=self.episodic_watermark,
         )
 

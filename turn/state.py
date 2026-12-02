@@ -43,14 +43,14 @@ class _TurnState:
     verification_nudge_fired: bool = False
     # Reproduce-before-edit steer: True once the first relevant file mutation
     # of the turn landed with zero verification runs recorded so far. Fires the
-    # fold-surviving steer at most once per turn (see _dispatch_sequential_call /
+    # steer at most once per turn (see _dispatch_sequential_call /
     # _dispatch_round).
     repro_steer_fired: bool = False
     # No-failure-observed steer: True once the turn's first relevant file mutation
     # landed while >= 1 verification run had been recorded AND every one passed,
     # on a task whose original request reads as a bug report. Mutually exclusive
-    # with repro_steer_fired (that owns the zero-runs case). Fires the fold-
-    # surviving steer at most once per turn (see _dispatch_sequential_call /
+    # with repro_steer_fired (that owns the zero-runs case). Fires the
+    # steer at most once per turn (see _dispatch_sequential_call /
     # _dispatch_round).
     no_failure_steer_fired: bool = False
     # Empty-answer bounce: the model returned no text and no tool calls (a
