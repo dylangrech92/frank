@@ -105,8 +105,6 @@ Or in Claude Desktop (`claude_desktop_config.json`):
 }
 ```
 
-Only one agent run can be live at a time per machine and user (the LLM server has a single request slot); a second call is rejected immediately with `Rate Limit: Only 1 instance of coding-agent can be executed at a time. Try again later`.
-
 ### 3b. Run directly from the CLI
 
 `--mode` is required for every launch that talks to an LLM — it selects the tool set (`research`, `code`, `qa`, `performance_debug`, or `verify`) loaded into the request from turn 0.

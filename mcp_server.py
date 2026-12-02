@@ -35,7 +35,6 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP, Context
 
-import instance_lock
 from runtime.watchdog import run_until_idle
 
 # ---------------------------------------------------------------------------
@@ -96,21 +95,6 @@ async def _run_agent(
         RuntimeError: If the subprocess goes idle, fails to start, or produces
             unparseable output.
     """
-    lock_fd = instance_lock.acquire()
-    try:
-        return await _run_agent_locked(mode, prompt, working_dir, ctx, lock_fd)
-    finally:
-        os.close(lock_fd)
-
-
-async def _run_agent_locked(
-    mode: str,
-    prompt: str,
-    working_dir: str,
-    ctx: Context | None,
-    lock_fd: int,
-) -> dict:
-    """Body of ``_run_agent`` once the machine-wide instance lock is held."""
     working_path = Path(working_dir).expanduser().resolve()
     if not working_path.is_dir():
         raise RuntimeError(f"working_dir does not exist or is not a directory: {working_path}")
@@ -124,18 +108,17 @@ async def _run_agent_locked(
                 await ctx.report_progress(elapsed, None, f"agent running ({elapsed}s elapsed)")
 
     heartbeat = asyncio.create_task(_heartbeat())
-    # A cancelled call must not leave the agent running (and holding the
-    # instance lock): the supervising thread outlives the await, so signal it.
+    # A cancelled call must not leave the agent running: the supervising
+    # thread outlives the await, so signal it.
     stop = threading.Event()
     try:
         run = await asyncio.to_thread(
             run_until_idle,
             [sys.executable, str(MAIN_PY), "-p", "-", "--json", "--mode", mode],
             cwd=str(working_path),
-            env={**os.environ, instance_lock.ENV_FD: str(lock_fd)},
+            env=dict(os.environ),
             idle_timeout_s=IDLE_TIMEOUT_S,
             stdin_text=prompt.strip(),
-            pass_fds=(lock_fd,),
             stop=stop,
         )
     except OSError as exc:
@@ -264,8 +247,6 @@ async def research(prompt: str, working_dir: str, ctx: Context) -> str:
     """
     try:
         envelope = await _run_agent("research", prompt, working_dir, ctx=ctx)
-    except instance_lock.InstanceBusy as exc:
-        return str(exc)
     except RuntimeError as exc:
         return f"Error: {exc}"
 
@@ -293,8 +274,6 @@ async def code(prompt: str, working_dir: str, ctx: Context) -> str:
     """
     try:
         envelope = await _run_agent("code", prompt, working_dir, ctx=ctx)
-    except instance_lock.InstanceBusy as exc:
-        return str(exc)
     except RuntimeError as exc:
         return json.dumps({"status": "error", "error": str(exc)}, indent=2)
 
@@ -322,8 +301,6 @@ async def qa(prompt: str, working_dir: str, ctx: Context) -> str:
     """
     try:
         envelope = await _run_agent("qa", prompt, working_dir, ctx=ctx)
-    except instance_lock.InstanceBusy as exc:
-        return str(exc)
     except RuntimeError as exc:
         return json.dumps({"status": "error", "error": str(exc)}, indent=2)
 
@@ -351,8 +328,6 @@ async def performance_debug(prompt: str, working_dir: str, ctx: Context) -> str:
     """
     try:
         envelope = await _run_agent("performance_debug", prompt, working_dir, ctx=ctx)
-    except instance_lock.InstanceBusy as exc:
-        return str(exc)
     except RuntimeError as exc:
         return json.dumps({"status": "error", "error": str(exc)}, indent=2)
 
@@ -389,8 +364,6 @@ async def verify(prompt: str, working_dir: str, ctx: Context) -> str:
     """
     try:
         envelope = await _run_agent("verify", prompt, working_dir, ctx=ctx)
-    except instance_lock.InstanceBusy as exc:
-        return str(exc)
     except RuntimeError as exc:
         return json.dumps({"status": "error", "error": str(exc)}, indent=2)
 

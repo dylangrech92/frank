@@ -43,7 +43,6 @@ def run_until_idle(
     idle_timeout_s: float,
     stdin_text: str | None = None,
     hard_timeout_s: float | None = None,
-    pass_fds: tuple[int, ...] = (),
     stop: threading.Event | None = None,
 ) -> SupervisedRun:
     """Run *cmd* to completion unless its stderr stays silent for *idle_timeout_s*.
@@ -71,7 +70,6 @@ def run_until_idle(
         stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        pass_fds=pass_fds,
         start_new_session=True,
     )
 

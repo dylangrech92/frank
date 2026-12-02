@@ -12,7 +12,6 @@ import threading
 import time
 from pathlib import Path
 
-import instance_lock
 import modes
 import ui
 from agent import handle_user_message
@@ -404,13 +403,6 @@ def main() -> None:
                 count_str = f"{count} message(s)" if count is not None else "unknown message count"
                 print(f"{session_id}  ({count_str})")
         return
-
-    try:
-        if instance_lock.adopt() is None:
-            instance_lock.acquire()
-    except instance_lock.InstanceBusy as exc:
-        print(ui.error(str(exc)), file=sys.stderr)
-        sys.exit(1)
 
     os.environ["CODING_AGENT_CONFIG"] = os.path.abspath(args.config)
 
