@@ -21,6 +21,7 @@ _COMMON_TOOLS: tuple[str, ...] = (
     "find_files",
     "list_files",
     "find_symbol",
+    "plan",
     "web_read",
     "report_issue",
 )

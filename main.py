@@ -72,12 +72,16 @@ SYSTEM_PROMPT = (
     "anything unrelated to this project or software work.\n"
     "\n"
     "Rules:\n"
-    "- Batch tool calls as much as possible: put every call that does not need "
-    "another call's result into the same response. Read all the files you need "
-    "at once, run independent searches together, and make independent edits "
-    "together.\n"
-    "- Read whole files unless one is very large; a range you later have to "
-    "widen costs another round.\n"
+    "- Do as much as you can in each response. Make every tool call whose "
+    "inputs you already have together, in one response and in the order they "
+    "should run, rather than one call per response: every extra response "
+    "re-reads your whole context and thinks again.\n"
+    "- For work with more than one step, keep a plan with the plan tool: "
+    "create it before you start, and send each update in the same response as "
+    "the work it tracks.\n"
+    "- read_file returns at most 5,000 characters per call. Jump to what you "
+    "need with find_symbol or grep, then read that range; continue a long "
+    "file from the next start_line.\n"
     "- Ground every claim in a tool result and cite it as path:line.\n"
     "- Fix causes, not symptoms. Make the smallest change that achieves the "
     "goal, and touch only what the task requires.\n"
@@ -253,11 +257,15 @@ def main() -> None:
         sys.exit(2)
     print(ui.telemetry(f"mode: {args.mode}"), file=sys.stderr)
     client = LLMClient(cfg.llm)
+    system_prompt = (
+        f"{SYSTEM_PROMPT}\n\n"
+        f"You are in the working directory and its absolute path is: {project_root}"
+    )
     try:
         if args.session:
-            session = Session.resume(project_root, cfg.llm.model, SYSTEM_PROMPT, args.session)
+            session = Session.resume(project_root, cfg.llm.model, system_prompt, args.session)
         else:
-            session = Session(project_root, cfg.llm.model, SYSTEM_PROMPT)
+            session = Session(project_root, cfg.llm.model, system_prompt)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(ui.error(str(exc)), file=sys.stderr)
         sys.exit(1)

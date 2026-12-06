@@ -1,21 +1,3 @@
-"""Shared boilerplate for the single-file edit tools.
-
-The leading underscore keeps this module out of tool discovery by the registry.
-``write_file`` and ``edit_file`` both have to resolve a path under the project
-root, reject non-files, refuse to write against a stale or never-read view of a
-file, and — after a successful write — re-stamp the read registry and emit
-exactly one mutation event.  Centralizing that surface here keeps the tools
-byte-identical on their error codes, hints, and the record_read/emit_mutation
-ordering, instead of each maintaining its own copy.
-
-Exports
--------
-resolve_existing_file : resolve a path under root and confirm it is a regular file
-freshness_gate        : refuse a write against a stale / never-read file view
-finalize_write        : re-stamp the read registry + emit one 'changed' event
-looks_line_numbered   : True when a search string carries read_file's number prefix
-"""
-
 from __future__ import annotations
 
 import re
@@ -25,19 +7,43 @@ from tools._read_registry import check_fresh, record_read
 from tools._sandbox import emit_mutation, resolve_in_root
 from tools.result import ToolResult
 
-# read_file renders content cat -n style ("     1\t<line>"); this matches a
-# leading, optionally space-padded line number followed by the tab separator.
 _LINE_NUMBER_PREFIX = re.compile(r'^\s*\d+\t')
 
 
-def resolve_existing_file(raw_path: str) -> tuple[Path | None, ToolResult | None]:
-    """Resolve *raw_path* under the project root and confirm it is a regular file.
+def read_raw(path: str | Path) -> str:
+    with open(path, encoding='utf-8', newline='') as handle:
+        return handle.read()
 
-    Returns ``(resolved, None)`` when the path stays under the root and points at
-    an existing regular file, or ``(None, error)`` carrying the shared error
-    contract otherwise: ``path-escapes-root``, ``not-found`` (with the write_file
-    hint), or ``not-a-file``.
-    """
+
+def detect_ending(text: str) -> str:
+    crlf = text.count('\r\n')
+    lf_only = text.count('\n') - crlf
+    cr_only = text.count('\r') - crlf
+    if (crlf and (lf_only or cr_only)) or cr_only:
+        return 'mixed'
+    if crlf:
+        return 'crlf'
+    if lf_only:
+        return 'lf'
+    return 'none'
+
+
+def normalize(text: str) -> str:
+    return text.replace('\r\n', '\n')
+
+
+def restore(text: str, ending: str) -> str:
+    if ending == 'crlf':
+        return text.replace('\n', '\r\n')
+    return text
+
+
+def write_raw(path: str | Path, text: str) -> None:
+    with open(path, 'w', encoding='utf-8', newline='') as handle:
+        handle.write(text)
+
+
+def resolve_existing_file(raw_path: str) -> tuple[Path | None, ToolResult | None]:
     try:
         resolved = resolve_in_root(Path.cwd(), raw_path)
     except ValueError as exc:
@@ -60,13 +66,6 @@ def resolve_existing_file(raw_path: str) -> tuple[Path | None, ToolResult | None
 
 
 def freshness_gate(resolved: Path, raw_path: str) -> ToolResult | None:
-    """Refuse to write against a stale or never-read view of *resolved*.
-
-    Returns a ``file-changed-on-disk`` error when the file changed on disk since
-    this session last read it, a ``not-read-yet`` error when this session never
-    read it, or ``None`` when the session's view is fresh and the write may
-    proceed.
-    """
     freshness = check_fresh(resolved)
     if freshness == 'stale':
         return ToolResult.err(
@@ -84,26 +83,11 @@ def freshness_gate(resolved: Path, raw_path: str) -> ToolResult | None:
 
 
 def finalize_write(resolved: Path) -> None:
-    """Re-stamp the read registry and emit exactly one 'changed' mutation event.
-
-    Call after a successful write so this session's own write does not make the
-    file look stale for its next edit, and downstream mutation subscribers see
-    the change exactly once.  Ordering (record_read then emit_mutation) is fixed
-    here so every edit tool matches.
-    """
     record_read(resolved)
     emit_mutation('changed', resolved)
 
 
 def looks_line_numbered(text: str) -> bool:
-    """Return True when every non-empty line of *text* carries a line-number prefix.
-
-    read_file renders content cat -n style (``     1\\t<line>``); a model
-    sometimes pastes those numbered lines straight into a ``search`` string,
-    which then matches nothing.  This cheap check runs only on the no-match path
-    so the replace tools can point at the real cause instead of a generic
-    "not found".
-    """
     non_empty = [line for line in text.split('\n') if line != '']
     if not non_empty:
         return False

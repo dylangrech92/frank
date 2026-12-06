@@ -4,10 +4,15 @@ import difflib
 from typing import Any
 
 from tools._edit import (
+    detect_ending,
     finalize_write,
     freshness_gate,
     looks_line_numbered,
+    normalize,
+    read_raw,
     resolve_existing_file,
+    restore,
+    write_raw,
 )
 from tools.base import Tool
 from tools.result import ToolResult
@@ -113,13 +118,30 @@ class EditFile(Tool):
             return invalid
         assert isinstance(edits, list)
 
-        content = resolved.read_text(encoding='utf-8')
+        try:
+            raw = read_raw(resolved)
+        except UnicodeDecodeError:
+            return ToolResult.err(
+                f'{raw_path} is not valid UTF-8 and cannot be edited.',
+                code='decode-error',
+                hint='Re-save the file as UTF-8 first.',
+            )
+
+        ending = detect_ending(raw)
+        if ending == 'mixed':
+            return ToolResult.err(
+                f'{raw_path} mixes \\r\\n and \\n line endings and cannot be edited without rewriting unrelated lines.',
+                code='mixed-line-endings',
+                hint='Normalize the file to one line ending, re-read it, then edit it.',
+            )
+
+        content = normalize(raw)
 
         new_content = content
         total = len(edits)
         for idx, edit in enumerate(edits, 1):
-            search = edit['search']
-            replace = edit['replace']
+            search = normalize(edit['search'])
+            replace = normalize(edit['replace'])
             count = new_content.count(search)
             if count == 0:
                 hint = (
@@ -163,7 +185,7 @@ class EditFile(Tool):
             )
             body = f'Applied {total} edits to {raw_path}.\n{diff_text}'
 
-        resolved.write_text(new_content, encoding='utf-8')
+        write_raw(resolved, restore(new_content, ending))
 
         finalize_write(resolved)
 

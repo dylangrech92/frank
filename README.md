@@ -137,7 +137,8 @@ Frank treats every IDE operation as an LLM-driveable tool. Every launch declares
 
 **Tool categories:**
 - **Navigation**: `find_symbol` (name search, plus `action=` for definition / references / implementations / type_definition / hover), `call_hierarchy`, `document_symbols`
-- **Editing**: `write_file` (create/new or full overwrite), `edit_file` (batched targeted search/replace edits), `delete_file`
+- **Reading**: `read_file` (at most 5,000 characters per call; larger files are read by line range)
+- **Editing**: `write_file` (create/new or full overwrite), `edit_file` (batched targeted search/replace edits that keep the file's line endings), `delete_file`
 - **Terminal**: `run_command`, `read_output`, `stop_process`
 - **Testing**: `run_tests`, `verify_scratch`
 - **Debugging** (DAP): `set_breakpoint`, `debug_start`, `debug_control`, `debug_inspect`, `debug_stop`
@@ -145,6 +146,7 @@ Frank treats every IDE operation as an LLM-driveable tool. Every launch declares
 - **Browser** (Playwright, `verify` mode): `navigate`, `snapshot`, `click`, `fill`, `press`, `hover_element`, `select_option`, `scroll`, `wait_for`, `screenshot`, `console_logs`, `network_requests`, `http_request`, `handle_dialog`, `report`
 - **Web**: `web_search`, `web_read`
 - **Search**: `grep` (ripgrep regex), `find_files`, `list_files`
+- **Planning**: `plan` (the agent's to-do list for the run)
 - **Harness feedback**: `report_issue` (log a tool or harness failure for the maintainer)
 
 **No per-project memory.** Frank is stateless across runs by design: it is called by an orchestrator that owns its own memory, so the agent keeps no knowledge store, runs no orientation pass before a task, and consolidates nothing afterwards. Each run starts from the code on disk plus what the mode's tools can read.

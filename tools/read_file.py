@@ -7,6 +7,8 @@ from tools.base import Tool
 from tools.result import ToolResult
 from tools._read_registry import record_read
 
+_MAX_CHARS = 5_000
+
 
 def _number_lines(lines: list[str], first_lineno: int) -> str:
     return '\n'.join(
@@ -17,7 +19,7 @@ def _number_lines(lines: list[str], first_lineno: int) -> str:
 class ReadFile(Tool):
     name = 'read_file'
     description = (
-        'Reads a file and returns its contents, with an optional line range. '
+        f'Reads a file and returns its contents, with an optional line range, at most {_MAX_CHARS} characters per call. '
         'Output is cat -n style: every line is prefixed with its true 1-based file line number '
         'and a tab. The line numbers are display-only \u2014 never include them in file content you '
         'write, nor in search strings for edit_file. '
@@ -63,12 +65,11 @@ class ReadFile(Tool):
         content = resolved.read_text(encoding='utf-8', errors='replace')
 
         if start_line is None and end_line is None:
-            MAX_CHARACTERS = 50000
-            if len(content) > MAX_CHARACTERS:
+            if len(content) > _MAX_CHARS:
                 lines_count = len(content.splitlines())
                 return ToolResult.err(
                     f'{raw_path} is too large ({len(content)} characters, {lines_count} '
-                    'lines). Use find_symbol to jump to the relevant symbol, then '
+                    f'lines; read_file returns at most {_MAX_CHARS} characters). Use find_symbol to jump to the relevant symbol, then '
                     'read_file with start_line and end_line for just that range.',
                     code='file-too-large',
                     hint='Use find_symbol to locate the symbol, then read_file with start_line/end_line for its range.',
@@ -134,10 +135,10 @@ class ReadFile(Tool):
 
         sliced = lines[(start_line - 1): end_line]  # type: ignore[index]
         returned = '\n'.join(sliced)
-        MAX_CHARACTERS = 50000
-        if len(returned) > MAX_CHARACTERS:
+        if len(returned) > _MAX_CHARS:
                 return ToolResult.err(
-                    f'{raw_path} is too large ({len(returned)} characters for the requested line range). '
+                    f'{raw_path} is too large ({len(returned)} characters for lines {start_line}-{end_line} of {total_lines}; '
+                    f'read_file returns at most {_MAX_CHARS} characters). '
                     'Use find_symbol to jump to the relevant symbol and request a narrower range.',
                     code='file-too-large',
                     hint='Use find_symbol to locate the symbol, then read_file with a narrower start_line/end_line range.',
