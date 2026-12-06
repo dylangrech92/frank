@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from lsp.manager import LSPUnavailableError, path_to_uri
-from lsp.locations import display_path, flatten_symbols, render_symbol_line
+from lsp.locations import flatten_symbols, render_symbol_line
 from tools.base import Tool
 from tools.result import ToolResult
 
@@ -55,7 +55,7 @@ class DocumentSymbols(Tool):
         if language is None:
             return ToolResult.err(
                 f'no language server configured for this file type '
-                f'({Path(raw_path).suffix})',
+                f'({resolved.suffix})',
                 code='lsp-unavailable',
                 hint='Try get_diagnostics for a supported file type.',
             )
@@ -92,13 +92,12 @@ class DocumentSymbols(Tool):
 
         syms = flatten_symbols(result)
         if not syms:
-            return ToolResult.ok(f'no symbols in {raw_path}')
+            return ToolResult.ok(f'no symbols in {resolved}')
 
-        lines = [render_symbol_line(s, str(MANAGER._root_path)) for s in syms]
-        rel = display_path(str(resolved), str(Path.cwd()))
+        lines = [render_symbol_line(s) for s in syms]
 
         return ToolResult.ok(
             '\n'.join(lines),
-            path=rel,
+            path=str(resolved),
             count=len(syms),
         )

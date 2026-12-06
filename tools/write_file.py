@@ -25,7 +25,7 @@ class WriteFile(Tool):
         'properties': {
             'path': {
                 'type': 'string',
-                'description': 'Path relative to the project root where the file should be written.',
+                'description': 'Where to write the file: relative to the project root, or an absolute path inside it.',
             },
             'contents': {
                 'type': 'string',
@@ -46,12 +46,12 @@ class WriteFile(Tool):
 
         if resolved.exists() and not resolved.is_file():
             return ToolResult.err(
-                f'{raw_path} is a directory, not a file.',
+                f'{resolved} is a directory, not a file.',
                 code='not-a-file',
             )
 
         if resolved.exists():
-            stale_error = freshness_gate(resolved, raw_path)
+            stale_error = freshness_gate(resolved)
             if stale_error is not None:
                 return stale_error
 
@@ -62,7 +62,7 @@ class WriteFile(Tool):
             new_size = len(contents.encode('utf-8'))
             if existing_size >= 4000 and new_size * 20 < existing_size:
                 return ToolResult.err(
-                    f'{raw_path}: refusing to overwrite a {existing_size}-byte file '
+                    f'{resolved}: refusing to overwrite a {existing_size}-byte file '
                     f'with {new_size} bytes — this looks like a partial edit (a '
                     f'snippet), not a full rewrite, and would destroy the existing '
                     f'content. Use edit_file for a targeted edit, or delete_file '
@@ -74,8 +74,8 @@ class WriteFile(Tool):
             write_raw(resolved, contents)
             finalize_write(resolved)
             return ToolResult.ok(
-                f'File updated: {raw_path}',
-                path=raw_path,
+                f'File updated: {resolved}',
+                path=str(resolved),
                 bytes_written=len(contents.encode('utf-8')),
                 overwritten=True,
             )
@@ -84,8 +84,8 @@ class WriteFile(Tool):
         write_raw(resolved, contents)
         emit_mutation('created', resolved)
         return ToolResult.ok(
-            f'File created: {raw_path}',
-            path=raw_path,
+            f'File created: {resolved}',
+            path=str(resolved),
             bytes_written=len(contents.encode('utf-8')),
             created=True,
         )

@@ -16,7 +16,3 @@ def locate_rg() -> tuple[str | None, ToolResult | None]:
             hint='Install it with: brew install ripgrep',
         )
     return rg, None
-
-
-def strip_dot_prefix(lines: list[str]) -> list[str]:
-    return [line[2:] if line.startswith('./') else line for line in lines]

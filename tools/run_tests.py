@@ -54,7 +54,7 @@ class RunTests(Tool):
         'properties': {
             'path': {
                 'type': 'string',
-                'description': 'Directory (or file) relative to the project root to run tests for. Defaults to the project root.',
+                'description': 'Directory or file to run tests for: relative to the project root, or an absolute path inside it. Defaults to the project root.',
             },
             'pattern': {
                 'type': 'string',

@@ -4,7 +4,7 @@ import json
 import os
 import shlex
 import shutil
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -66,6 +66,10 @@ def _relpath(filename: str, project_root: Path) -> str:
         return filename
 
 
+def _abspath(filename: str, project_root: Path) -> str:
+    return str((project_root / filename).resolve())
+
+
 def _parse_ruff(stdout: str, project_root: Path) -> list[LintIssue]:
     data = json.loads(stdout) if stdout.strip() else []
     if not isinstance(data, list):
@@ -75,7 +79,7 @@ def _parse_ruff(stdout: str, project_root: Path) -> list[LintIssue]:
     for item in data:
         loc = item.get('location') or {}
         issues.append(LintIssue(
-            path=_relpath(str(item.get('filename', '')), project_root),
+            path=_abspath(str(item.get('filename', '')), project_root),
             line=int(loc.get('row') or 0),
             col=int(loc.get('column') or 0),
             rule=str(item.get('code') or ''),
@@ -94,10 +98,10 @@ def _parse_eslint(stdout: str, project_root: Path) -> list[LintIssue]:
     severity_map = {1: 'warning', 2: 'error'}
     issues: list[LintIssue] = []
     for file_entry in data:
-        rel = _relpath(str(file_entry.get('filePath', '')), project_root)
+        path = _abspath(str(file_entry.get('filePath', '')), project_root)
         for m in file_entry.get('messages') or []:
             issues.append(LintIssue(
-                path=rel,
+                path=path,
                 line=int(m.get('line') or 0),
                 col=int(m.get('column') or 0),
                 rule=str(m.get('ruleId') or 'syntax-error'),
@@ -119,10 +123,10 @@ def _parse_phpstan(stdout: str, project_root: Path) -> list[LintIssue]:
 
     issues: list[LintIssue] = []
     for filepath, info in files.items():
-        rel = _relpath(str(filepath), project_root)
+        path = _abspath(str(filepath), project_root)
         for m in (info or {}).get('messages') or []:
             issues.append(LintIssue(
-                path=rel,
+                path=path,
                 line=int(m.get('line') or 0),
                 col=0,
                 rule=str(m.get('identifier') or 'phpstan'),
@@ -147,7 +151,7 @@ def _parse_clippy(stdout: str, project_root: Path) -> list[LintIssue]:
         if level not in ('error', 'warning') or span is None:
             continue
         issue = LintIssue(
-            path=_relpath(str(project_root / str(span.get('file_name', ''))), project_root),
+            path=_abspath(str(span.get('file_name', '')), project_root),
             line=int(span.get('line_start') or 0),
             col=int(span.get('column_start') or 0),
             rule=str((message.get('code') or {}).get('code') or ''),
@@ -339,9 +343,9 @@ def _run_per_workspace(
                 f"'{command[0]}' exited {result.get('exit_code')} in {workspace} without reporting why",
             )
         for issue in found:
-            location = (workspace / issue.path).resolve()
+            location = Path(issue.path)
             if any(location == t or t in location.parents for t in targets):
-                issues.append(replace(issue, path=_relpath(str(location), project_root)))
+                issues.append(issue)
     return issues, ''
 
 

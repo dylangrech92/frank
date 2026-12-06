@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
@@ -73,7 +72,6 @@ class GetDiagnostics(Tool):
                 )
             return ToolResult.ok('\n'.join(health_lines + ['no diagnostics']))
 
-        root = Path(manager._root_path)
         severity_map = {1: 'error', 2: 'warning', 3: 'info', 4: 'hint'}
 
         lines: list[str] = []
@@ -82,10 +80,6 @@ class GetDiagnostics(Tool):
                 path = uri_to_path(uri)
             except Exception:
                 path = uri
-            try:
-                rel = os.path.relpath(path, root)
-            except ValueError:  # pragma: no cover -- Windows edge case
-                rel = path
 
             rng = diagnostic.get('range', {})
             start = rng.get('start', {})
@@ -96,7 +90,7 @@ class GetDiagnostics(Tool):
             message = diagnostic.get('message', '')
             marker = ' [deprecated]' if is_deprecated(diagnostic) else ''
 
-            lines.append(f'{rel}:{line + 1}:{col + 1} {severity_word}{marker} {message}')
+            lines.append(f'{path}:{line + 1}:{col + 1} {severity_word}{marker} {message}')
 
         n = len(lines)
         lines.append(f'-- {n} diagnostics')

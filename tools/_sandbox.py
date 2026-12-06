@@ -8,30 +8,19 @@ IGNORED_DIRS = frozenset({'.git', '.coding_agent', '__pycache__', 'node_modules'
 
 def resolve_in_root(root: str | Path, candidate: str | Path) -> Path:
     root_path = Path(root).resolve()
-    cand_path = Path(candidate)
-
-    if cand_path.is_absolute():
-        raise ValueError(
-            f"absolute paths are not allowed; paths must be given relative "
-            f"to the project root. Got: {candidate!r}"
-        )
-
-    resolved = (root_path / cand_path).resolve()
+    resolved = (root_path / Path(candidate).expanduser()).resolve()
 
     if resolved == root_path or resolved.is_relative_to(root_path):
         return resolved
 
-    raise ValueError(
-        f"path escapes the project root: {candidate!r} "
-        f"resolves to {resolved}, which is not under {root_path}"
-    )
+    raise ValueError(f"{resolved} is outside the project root {root_path}.")
 
 
 def resolve_existing_file(root: str | Path, candidate: str | Path) -> Path:
     resolved = resolve_in_root(root, candidate)
     if not resolved.is_file():
         raise ValueError(
-            f"target file not found: {candidate!r} (resolved to {resolved})"
+            f"target file not found: {resolved}"
         )
     return resolved
 

@@ -85,7 +85,7 @@ def _run_checks(dispatch, root: Path, check) -> None:
     res = dispatch('grep', {'pattern': 'plain', 'path': 'build.sh'})
     body = str(res.body)
     check(
-        res.status == 'success' and body.strip() == 'build.sh:3:plain line',
+        res.status == 'success' and body.strip() == f"{(root / 'build.sh').resolve()}:3:plain line",
         f'file-path scope must report build.sh:3 with its path, got body={body[:200]!r}',
     )
 

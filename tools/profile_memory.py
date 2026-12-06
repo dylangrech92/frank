@@ -320,7 +320,7 @@ class ProfileMemory(Tool):
             'target': {
                 'type': 'string',
                 'description': (
-                    'Project-relative path to the script to profile. Exactly '
+                    'Path to the script to profile, relative to the project root or absolute inside it. Exactly '
                     'one of target or snippet must be provided.'
                 ),
             },

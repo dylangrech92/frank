@@ -6,8 +6,7 @@ from typing import Any
 
 from tools.base import Tool
 from tools.result import ToolResult
-from lsp.locations import display_path
-from tools._rg import IGNORE_GLOB, locate_rg, strip_dot_prefix
+from tools._rg import IGNORE_GLOB, locate_rg
 
 
 _GLOB_METACHARS = frozenset('*?[]{}')
@@ -18,8 +17,8 @@ _MAX_RESULTS = 200
 class FindFiles(Tool):
     name = 'find_files'
     description = (
-        'Find files by NAME/glob pattern (gitignore-aware), returning paths '
-        'relative to the project root, absolute outside it. Use grep to search file contents, '
+        'Find files by NAME/glob pattern (gitignore-aware), returning absolute paths. '
+        'Use grep to search file contents, '
         'find_symbol for code symbols.'
     )
     action = 'find files'
@@ -60,16 +59,12 @@ class FindFiles(Tool):
         raw_path: str | None = kwargs.get('path')
         root = Path.cwd()
 
-        scope = '.'
-        if raw_path is not None:
-            search_dir = (root / Path(raw_path).expanduser()).resolve()
-            if not search_dir.is_dir():
-                return ToolResult.err(
-                    f'{raw_path} is not an existing directory.',
-                    code='not-a-directory',
-                )
-
-            scope = display_path(str(search_dir), str(root))
+        scope = (root / Path(raw_path or '.').expanduser()).resolve()
+        if not scope.is_dir():
+            return ToolResult.err(
+                f'{scope} is not an existing directory.',
+                code='not-a-directory',
+            )
 
         rg, rg_error = locate_rg()
         if rg is None:
@@ -116,10 +111,10 @@ class FindFiles(Tool):
 
     @staticmethod
     def _rg_files(
-        rg: str, root: Path, scope: str, extra: list[str]
+        rg: str, root: Path, scope: Path, extra: list[str]
     ) -> tuple[set[str], ToolResult | None]:
         result = subprocess.run(
-            [rg, '--files', *extra, '--glob', IGNORE_GLOB, scope],
+            [rg, '--files', *extra, '--glob', IGNORE_GLOB, str(scope)],
             capture_output=True,
             text=True,
             cwd=str(root),
@@ -132,4 +127,4 @@ class FindFiles(Tool):
                 code='search-failed',
             )
 
-        return set(strip_dot_prefix(result.stdout.splitlines())), None
+        return set(result.stdout.splitlines()), None

@@ -47,7 +47,8 @@ class ListFiles(Tool):
 
     name = 'list_files'
     description = (
-        'Lists the project file tree while respecting gitignore rules.'
+        'Lists a directory tree while respecting gitignore rules. The first line is '
+        "the directory's absolute path; the indented entries below it are its contents."
     )
     action = 'list files'
     oversize_hint = 'pass a subdirectory path'
@@ -76,7 +77,7 @@ class ListFiles(Tool):
             )
 
         patterns = _load_gitignore_patterns(target_root)
-        lines: list[str] = []
+        lines: list[str] = [f'{target}/']
         entries = 0
 
         def _recurse(dir_path: Path, depth: int) -> None:
@@ -91,6 +92,6 @@ class ListFiles(Tool):
                 if entry.is_dir():
                     _recurse(entry, depth + 1)
 
-        _recurse(target, 0)
+        _recurse(target, 1)
 
         return ToolResult.ok('\n'.join(lines), entries=entries)

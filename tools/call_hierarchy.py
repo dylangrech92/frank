@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from lsp.manager import LSPUnavailableError, path_to_uri
-from lsp.locations import display_path, format_location, symbol_kind_name
+from lsp.locations import format_location, symbol_kind_name
 from tools.base import Tool
 from tools.result import ToolResult
 
@@ -97,7 +97,7 @@ class CallHierarchy(Tool):
         if language is None:
             return ToolResult.err(
                 f'no language server configured for this file type '
-                f'({Path(raw_path).suffix})',
+                f'({resolved.suffix})',
                 code='lsp-unavailable',
                 hint='Try get_diagnostics for a supported file type.',
             )
@@ -137,7 +137,7 @@ class CallHierarchy(Tool):
 
         if prepare_result is None or (isinstance(prepare_result, list) and len(prepare_result) == 0):
             return ToolResult.ok(
-                f'no callable symbol at {raw_path}:{line}:{column}'
+                f'no callable symbol at {resolved}:{line}:{column}'
             )
 
         first_item = prepare_result[0]
@@ -193,15 +193,13 @@ class CallHierarchy(Tool):
             sel_char = int(start.get('character', 0)) if isinstance(start, dict) else 0
 
             item_uri = item.get('uri', '')
-            location_str = format_location(item_uri, sel_line, sel_char, str(MANAGER._root_path))
+            location_str = format_location(item_uri, sel_line, sel_char)
 
             lines.append(f'{name} [{kind_str}] — {location_str}')
 
-        rel = display_path(str(resolved), str(Path.cwd()))
-
         return ToolResult.ok(
             '\n'.join(lines),
-            path=rel,
+            path=str(resolved),
             line=line,
             column=column,
             count=len(call_result),

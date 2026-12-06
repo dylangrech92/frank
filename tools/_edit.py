@@ -51,31 +51,31 @@ def resolve_existing_file(raw_path: str) -> tuple[Path | None, ToolResult | None
 
     if not resolved.exists():
         return None, ToolResult.err(
-            f'{raw_path} does not exist.',
+            f'{resolved} does not exist.',
             code='not-found',
             hint="Use write_file to create a new file.",
         )
 
     if not resolved.is_file():
         return None, ToolResult.err(
-            f'{raw_path} is not a regular file.',
+            f'{resolved} is not a regular file.',
             code='not-a-file',
         )
 
     return resolved, None
 
 
-def freshness_gate(resolved: Path, raw_path: str) -> ToolResult | None:
+def freshness_gate(resolved: Path) -> ToolResult | None:
     freshness = check_fresh(resolved)
     if freshness == 'stale':
         return ToolResult.err(
-            f'{raw_path} changed on disk after you last read it — by your own last edit or another process.',
+            f'{resolved} changed on disk after you last read it — by your own last edit or another process.',
             code='file-changed-on-disk',
             hint='Re-read the file with read_file, then re-apply your edit against the current content.',
         )
     if freshness == 'unread':
         return ToolResult.err(
-            f'{raw_path} has not been read yet in this session.',
+            f'{resolved} has not been read yet in this session.',
             code='not-read-yet',
             hint='Read the file with read_file before editing it.',
         )

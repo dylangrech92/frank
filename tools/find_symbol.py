@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 from lsp.locations import flatten_symbols, render_locations, render_symbol_line
@@ -29,17 +30,14 @@ def _check_action(action: Any) -> str | None:
     return None
 
 
-def _sym_matches_path(sym: dict, relative_path: str) -> bool:
+def _sym_matches_path(sym: dict, target: Path) -> bool:
     uri = sym.get("uri")
     if not isinstance(uri, str):
         return False
     try:
-        abs_p = uri_to_path(uri)
+        return Path(uri_to_path(uri)).resolve() == target
     except Exception:  # noqa: E722
         return False
-    norm = str(abs_p).replace("\\", "/")
-    target = relative_path.lstrip("/").replace("\\", "/")
-    return norm == target or norm.endswith("/" + target)
 
 
 def _render_hover_response(response: Any) -> str:
@@ -76,7 +74,7 @@ class FindSymbol(Tool):
         'flat workspace listing. When the language server indexes dependency '
         'sources (rust-analyzer indexes every crate under ~/.cargo/registry), '
         'search, definition, references and hover also work inside that library '
-        'code, and results there are shown with absolute paths.'
+        'code. Every location is returned as an absolute path.'
     )
     parameters: dict[str, Any] = {
         'type': 'object',
@@ -99,8 +97,9 @@ class FindSymbol(Tool):
             'path': {
                 'type': 'string',
                 'description': (
-                    'Optional file path relative to the project root, used only '
-                    'to disambiguate when the query matches symbols in several files.'
+                    'Optional file path, relative to the project root or absolute, '
+                    'used only to disambiguate when the query matches symbols in '
+                    'several files.'
                 ),
             },
         },
@@ -172,7 +171,7 @@ class FindSymbol(Tool):
             )
 
         if action == 'search':
-            lines = [render_symbol_line(s, str(MANAGER._root_path)) for s in syms]
+            lines = [render_symbol_line(s) for s in syms]
             n = len(syms)
             singular = 'symbol' if n == 1 else 'symbols'
             footer = f'-- {n} {singular}'
@@ -180,19 +179,21 @@ class FindSymbol(Tool):
             return ToolResult.ok(body, count=n)
 
         filtered = syms
+        target = None
         if path is not None:
+            target = (Path.cwd() / Path(path).expanduser()).resolve()
             filtered = [
                 s for s in syms
-                if _sym_matches_path(s, path)
+                if _sym_matches_path(s, target)
             ]
 
         if not filtered:
             msg = f"No symbol '{raw_query}' found"
-            if path is not None:
-                msg += f" in path {path!r}"
+            if target is not None:
+                msg += f" in {target}"
             return ToolResult.err(msg, code='symbol-not-found')
         if len(filtered) > 1:
-            lines = [f"- {render_symbol_line(s, str(MANAGER._root_path))}"
+            lines = [f"- {render_symbol_line(s)}"
                      for s in filtered]
             body = (
                 f'Multiple matches for "{raw_query}":\n'
@@ -292,8 +293,7 @@ class FindSymbol(Tool):
         if isinstance(result, list) and len(result) == 0:
             return ToolResult.ok(f'no {method} result for {raw_query!r}')
 
-        root = str(MANAGER._root_path)
-        lines = render_locations(result, root)
+        lines = render_locations(result)
         if not lines:
             return ToolResult.ok(f'no {method} result for {raw_query!r}')
 

@@ -1,8 +1,5 @@
-"""Set break point tool: registers a breakpoint at a file and line."""
-
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from tools.base import Tool
@@ -10,10 +7,7 @@ from tools.result import ToolResult
 
 
 class SetBreakpoint(Tool):
-    """Register a breakpoint in the debug adapter.
-
-    Works before or during a session; mid-session breakpoints take effect immediately.
-    """
+    """Register a breakpoint in the debug adapter."""
 
     name = 'set_breakpoint'
     description = (
@@ -40,16 +34,6 @@ class SetBreakpoint(Tool):
     }
 
     def run(self, **kwargs: Any) -> ToolResult:
-        """Execute the tool, registering a breakpoint.
-
-        Args:
-            **kwargs: Parsed from LLM function-call payload. Expects ``path`` (str),
-                ``line`` (int), and optional ``condition`` (str).
-
-        Returns:
-            A ``ToolResult`` with breakpoint status on success, or an error when
-            the debugger is unavailable (code ``debug-unavailable``).
-        """
         import main as main_module  # pylint: disable=import-outside-toplevel
 
         if main_module.DEBUG_MANAGER is None:
@@ -67,12 +51,7 @@ class SetBreakpoint(Tool):
         except Exception as exc:
             return ToolResult.err(f'failed to set breakpoint: {exc}', code='debug-error')
 
-        try:
-            rel = os.path.relpath(bp['file'], main_module.DEBUG_MANAGER._root)
-        except (ValueError, AttributeError):
-            rel = bp['file']
-
-        lines: list[str] = [f'breakpoint set at {rel}:{line}']
+        lines: list[str] = [f"breakpoint set at {bp['file']}:{line}"]
 
         if condition is not None:
             lines.append(f' (condition: {condition})')

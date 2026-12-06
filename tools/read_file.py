@@ -29,7 +29,7 @@ def _opened_for_lsp(key: str) -> bool:
         return True
 
 
-def _error_note(raw_path: str, resolved: Path) -> str | None:
+def _error_note(resolved: Path) -> str | None:
     key = str(resolved)
     if not registry.is_loaded('edit_file') or not _opened_for_lsp(key):
         return None
@@ -55,20 +55,20 @@ def _error_note(raw_path: str, resolved: Path) -> str | None:
             1 for published, diag in STORE.full() if published == uri and diag.get('severity') == 1
         )
     except Exception as exc:
-        print(f'read_file: error count for {raw_path} unavailable: {type(exc).__name__}({exc!r})', file=sys.stderr)
+        print(f'read_file: error count for {resolved} unavailable: {type(exc).__name__}({exc!r})', file=sys.stderr)
         return None
 
     if errors == 0:
-        head = f'{raw_path} currently has no errors.'
+        head = f'{resolved} currently has no errors.'
     elif errors == 1:
-        head = f'{raw_path} currently has 1 error.'
+        head = f'{resolved} currently has 1 error.'
     else:
-        head = f'{raw_path} currently has {errors} errors.'
+        head = f'{resolved} currently has {errors} errors.'
     return head + _COUNT_TAIL
 
 
-def _success(raw_path: str, resolved: Path, body: str, **meta: object) -> ToolResult:
-    note = _error_note(raw_path, resolved)
+def _success(resolved: Path, body: str, **meta: object) -> ToolResult:
+    note = _error_note(resolved)
     if note is not None:
         body = f'{body}\n{note}'
     return ToolResult.ok(body, **meta)
@@ -132,7 +132,7 @@ class ReadFile(Tool):
             if len(content) > _MAX_CHARS:
                 lines_count = len(content.splitlines())
                 return ToolResult.err(
-                    f'{raw_path} is too large ({len(content)} characters, {lines_count} '
+                    f'{resolved} is too large ({len(content)} characters, {lines_count} '
                     f'lines; read_file returns at most {_MAX_CHARS} characters). Use find_symbol to jump to the relevant symbol, then '
                     'read_file with start_line and end_line for just that range.',
                     code='file-too-large',
@@ -143,7 +143,7 @@ class ReadFile(Tool):
             lines_count = len(file_lines)
             record_read(resolved)
             return _success(
-                raw_path, resolved, _number_lines(file_lines, 1), total_lines=lines_count
+                resolved, _number_lines(file_lines, 1), total_lines=lines_count
             )
 
         if start_line is not None and end_line is not None:
@@ -203,7 +203,7 @@ class ReadFile(Tool):
         returned = '\n'.join(sliced)
         if len(returned) > _MAX_CHARS:
                 return ToolResult.err(
-                    f'{raw_path} is too large ({len(returned)} characters for lines {start_line}-{end_line} of {total_lines}; '
+                    f'{resolved} is too large ({len(returned)} characters for lines {start_line}-{end_line} of {total_lines}; '
                     f'read_file returns at most {_MAX_CHARS} characters). '
                     'Use find_symbol to jump to the relevant symbol and request a narrower range.',
                     code='file-too-large',
@@ -211,7 +211,6 @@ class ReadFile(Tool):
                 )
         record_read(resolved)
         return _success(
-            raw_path,
             resolved,
             _number_lines(sliced, start_line),
             total_lines=total_lines,

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import os
-
 from lsp.manager import uri_to_path
 
 
@@ -91,28 +89,21 @@ def normalize_locations(result) -> list[dict]:
     return out
 
 
-def display_path(abs_path: str, root_path: str) -> str:
-    rel = os.path.relpath(abs_path, root_path)
-    if rel == os.pardir or rel.startswith(os.pardir + os.sep):
-        return abs_path
-    return rel
-
-
-def format_location(uri: str, line: int, character: int, root_path: str) -> str:
+def format_location(uri: str, line: int, character: int) -> str:
     try:
-        shown = display_path(uri_to_path(uri), root_path)
+        shown = uri_to_path(uri)
     except Exception:  # noqa: E722
-        return f"{uri}:{line + 1}:{character + 1}"
+        shown = uri
 
     return f"{shown}:{line + 1}:{character + 1}"
 
 
-def render_locations(result, root_path: str) -> list[str]:
+def render_locations(result) -> list[str]:
     locations = normalize_locations(result)
     seen: set[str] = set()
     result_list: list[str] = []
     for loc in locations:
-        rendered = format_location(loc["uri"], loc["line"], loc["character"], root_path)
+        rendered = format_location(loc["uri"], loc["line"], loc["character"])
         if rendered not in seen:
             seen.add(rendered)
             result_list.append(rendered)
@@ -189,7 +180,7 @@ def flatten_symbols(result) -> list[dict]:
     return out
 
 
-def render_symbol_line(sym: dict, root_path: str) -> str:
+def render_symbol_line(sym: dict) -> str:
     prefix = "  " * sym.get("depth", 0)
     name = sym["name"]
     kind = sym["kind"]
@@ -206,7 +197,7 @@ def render_symbol_line(sym: dict, root_path: str) -> str:
         suffix_parts.append(f" (in {container})")
 
     if uri is not None and isinstance(uri, str):
-        formatted_loc = format_location(uri, line, character, root_path)
+        formatted_loc = format_location(uri, line, character)
         suffix_parts.append(f" — {formatted_loc}")
     else:
         suffix_parts.append(f" — line {line + 1}")

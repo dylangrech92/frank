@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import difflib
+from pathlib import Path
 from typing import Any
 
 from tools._edit import (
@@ -25,10 +26,10 @@ def _quote_start(text: str) -> str:
     return repr(head)
 
 
-def _validate_edits(edits: Any, raw_path: str) -> ToolResult | None:
+def _validate_edits(edits: Any, resolved: Path) -> ToolResult | None:
     if not isinstance(edits, list) or not edits:
         return ToolResult.err(
-            f'edit_file needs edits: a non-empty list of {{"search": ..., "replace": ...}} objects for {raw_path}.',
+            f'edit_file needs edits: a non-empty list of {{"search": ..., "replace": ...}} objects for {resolved}.',
             code='bad-arguments',
             hint='Pass at least one edit; put every change to this file in the one edits list.',
         )
@@ -66,7 +67,7 @@ class EditFile(Tool):
         'properties': {
             'path': {
                 'type': 'string',
-                'description': 'Path relative to the project root of the single file to edit.',
+                'description': 'The single file to edit: relative to the project root, or an absolute path inside it.',
             },
             'edits': {
                 'type': 'array',
@@ -109,11 +110,11 @@ class EditFile(Tool):
             return error
         assert resolved is not None
 
-        stale_error = freshness_gate(resolved, raw_path)
+        stale_error = freshness_gate(resolved)
         if stale_error is not None:
             return stale_error
 
-        invalid = _validate_edits(edits, raw_path)
+        invalid = _validate_edits(edits, resolved)
         if invalid is not None:
             return invalid
         assert isinstance(edits, list)
@@ -122,7 +123,7 @@ class EditFile(Tool):
             raw = read_raw(resolved)
         except UnicodeDecodeError:
             return ToolResult.err(
-                f'{raw_path} is not valid UTF-8 and cannot be edited.',
+                f'{resolved} is not valid UTF-8 and cannot be edited.',
                 code='decode-error',
                 hint='Re-save the file as UTF-8 first.',
             )
@@ -130,7 +131,7 @@ class EditFile(Tool):
         ending = detect_ending(raw)
         if ending == 'mixed':
             return ToolResult.err(
-                f'{raw_path} mixes \\r\\n and \\n line endings and cannot be edited without rewriting unrelated lines.',
+                f'{resolved} mixes \\r\\n and \\n line endings and cannot be edited without rewriting unrelated lines.',
                 code='mixed-line-endings',
                 hint='Normalize the file to one line ending, re-read it, then edit it.',
             )
@@ -155,7 +156,7 @@ class EditFile(Tool):
                         "the search matches the real file content."
                     )
                 return ToolResult.err(
-                    f'Edit {idx} of {total}: the search string was not found in {raw_path}: {_quote_start(search)}',
+                    f'Edit {idx} of {total}: the search string was not found in {resolved}: {_quote_start(search)}',
                     code='not-found',
                     hint=hint,
                 )
@@ -163,7 +164,7 @@ class EditFile(Tool):
                 return ToolResult.err(
                     (
                         f'Edit {idx} of {total}: found {count} occurrences of the search string in '
-                        f'{raw_path}; the edit was refused because the match must be unique: '
+                        f'{resolved}; the edit was refused because the match must be unique: '
                         f'{_quote_start(search)}'
                     ),
                     code='not-unique',
@@ -172,18 +173,18 @@ class EditFile(Tool):
             new_content = new_content.replace(search, replace, 1)
 
         if new_content == content:
-            body = f'Applied {total} edits to {raw_path}; the file content is unchanged.'
+            body = f'Applied {total} edits to {resolved}; the file content is unchanged.'
         else:
             diff_text = '\n'.join(
                 difflib.unified_diff(
                     content.splitlines(),
                     new_content.splitlines(),
-                    fromfile=raw_path,
-                    tofile=raw_path,
+                    fromfile=str(resolved),
+                    tofile=str(resolved),
                     lineterm='',
                 )
             )
-            body = f'Applied {total} edits to {raw_path}.\n{diff_text}'
+            body = f'Applied {total} edits to {resolved}.\n{diff_text}'
 
         write_raw(resolved, restore(new_content, ending))
 

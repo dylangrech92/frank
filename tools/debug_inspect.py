@@ -1,8 +1,5 @@
-"""debug_inspect tool — evaluate expressions, list scoped variables, or read the call stack."""
-
 from __future__ import annotations
 
-import os
 from typing import Any
 
 from tools.base import Tool
@@ -55,7 +52,6 @@ class DebugInspect(Tool):
             )
 
         mode = kwargs.get("mode")
-        root = mgr._root
 
         if mode == "evaluate":
             expr = kwargs.get("expression")
@@ -102,12 +98,7 @@ class DebugInspect(Tool):
                 return ToolResult.ok("no call stack (not paused)")
             lines = ["call stack (top first):"]
             for i, fr in enumerate(frames):
-                f = fr.get("file")
-                try:
-                    rel = os.path.relpath(f, root) if f else "?"
-                except Exception:
-                    rel = f or "?"
-                lines.append(f"  #{i} {fr.get('name','?')} at {rel}:{fr.get('line')}")
+                lines.append(f"  #{i} {fr.get('name','?')} at {fr.get('file') or '?'}:{fr.get('line')}")
             return ToolResult.ok("\n".join(lines), depth=len(frames))
 
         return ToolResult.err(

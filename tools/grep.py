@@ -6,8 +6,7 @@ from typing import Any
 
 from tools.base import Tool
 from tools.result import ToolResult
-from lsp.locations import display_path
-from tools._rg import IGNORE_GLOB, locate_rg, strip_dot_prefix
+from tools._rg import IGNORE_GLOB, locate_rg
 
 
 class Grep(Tool):
@@ -51,12 +50,9 @@ class Grep(Tool):
         glob = kwargs.get('glob')
         root = Path.cwd()
 
-        target = '.'
-        if raw_path is not None:
-            resolved = (root / Path(raw_path).expanduser()).resolve()
-            if not resolved.exists():
-                return ToolResult.err(f'{raw_path} does not exist.', code='path-not-found')
-            target = display_path(str(resolved), str(root))
+        target = (root / Path(raw_path or '.').expanduser()).resolve()
+        if not target.exists():
+            return ToolResult.err(f'{target} does not exist.', code='path-not-found')
 
         rg, rg_error = locate_rg()
         if rg is None:
@@ -71,7 +67,7 @@ class Grep(Tool):
         if isinstance(glob, str) and glob.strip():
             rg_args.extend(['--glob', glob])
         rg_args.extend([
-            '--hidden', '--glob', '!.git', '--glob', IGNORE_GLOB, '-e', pattern, '--', target,
+            '--hidden', '--glob', '!.git', '--glob', IGNORE_GLOB, '-e', pattern, '--', str(target),
         ])
 
         result = subprocess.run(
@@ -79,7 +75,7 @@ class Grep(Tool):
         )
 
         if result.returncode == 0:
-            lines = strip_dot_prefix(result.stdout.splitlines())
+            lines = result.stdout.splitlines()
             return ToolResult.ok('\n'.join(lines), match_count=len(lines))
         if result.returncode == 1:
             return ToolResult.ok('No matches found.', match_count=0)

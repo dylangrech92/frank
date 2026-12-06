@@ -1,12 +1,3 @@
-"""Trace-execution tool: exact call counts and stack depth for python.
-
-This tool is the python-only instrument for iteration counts and nesting
-depth.  It reports exact counts via ``sys.settrace`` — never times.  For php
-the parity boundary is cachegrind call counts from ``profile_hotspots``; for
-node the parity boundary is sampling-based data from ``profile_hotspots``.
-``trace_execution`` is the exact-counts instrument for python only.
-"""
-
 from __future__ import annotations
 
 import json
@@ -38,11 +29,6 @@ _SNIPPET_SUFFIX = '.py'
 def _resolve_focus_file(
     focus_file: str, root: Path,
 ) -> str:
-    """Resolve *focus_file* inside the project.
-
-    Returns the absolute path on success.  Raises ValueError on escape or
-    missing file.
-    """
     resolved = resolve_in_root(root, focus_file)
     if not resolved.is_file():
         raise ValueError(
@@ -52,15 +38,7 @@ def _resolve_focus_file(
 
 
 class TraceExecution(Tool):
-    """Python execution tracing: exact call counts, per-line hit counts, max stack depth.
-
-    Traces a target script (or snippet) with ``sys.settrace`` and reports
-    exact call counts per function, per-line hit counts for an optional
-    focus file, and maximum observed stack depth.  Reports counts only —
-    never times.  For php the parity boundary is cachegrind call counts
-    from ``profile_hotspots``; for node the parity boundary is sampling-based
-    data from ``profile_hotspots``.
-    """
+    """Python execution tracing: exact call counts, per-line hit counts, max stack depth."""
 
     name = 'trace_execution'
     description = (
@@ -80,7 +58,7 @@ class TraceExecution(Tool):
             'target': {
                 'type': 'string',
                 'description': (
-                    'Project-relative path to the script to trace. Exactly '
+                    'Path to the script to trace, relative to the project root or absolute inside it. Exactly '
                     'one of target or snippet must be provided.'
                 ),
             },
@@ -108,7 +86,7 @@ class TraceExecution(Tool):
             'focus_file': {
                 'type': 'string',
                 'description': (
-                    'A project-relative file path — collect per-line hit '
+                    'A file path, relative to the project root or absolute inside it — collect per-line hit '
                     'counts only for this file.'
                 ),
             },
@@ -130,22 +108,6 @@ class TraceExecution(Tool):
     }
 
     def run(self, **kwargs: Any) -> ToolResult:
-        """Execute the trace-execution tool.
-
-        Args:
-            target: Project-relative path to a script (optional).
-            snippet: Python source code to trace (optional).
-            args: Arguments forwarded to the traced program (optional).
-            is_module: Run target with -m (optional).
-            focus_file: Project-relative file path for per-line hit counts (optional).
-            top: Number of top entries to show (optional, default 15).
-            timeout: Max seconds to wait (optional, default 120).
-
-        Returns:
-            A ``ToolResult`` with the call-count table, optional line-hits
-            table, max stack depth, stdout/stderr tails, and any file mutations
-            the traced program produced.
-        """
         target_raw = kwargs.get('target')
         target = target_raw if isinstance(target_raw, str) else ''
         snippet_raw = kwargs.get('snippet')
@@ -161,7 +123,6 @@ class TraceExecution(Tool):
         timeout_raw = kwargs.get('timeout')
         timeout: int = timeout_raw if isinstance(timeout_raw, int) else 120
 
-        # --- Argument validation ---
         if not target and not snippet:
             return ToolResult.err(
                 'Exactly one of "target" or "snippet" must be provided.',
@@ -199,7 +160,6 @@ class TraceExecution(Tool):
 
         root = Path.cwd()
 
-        # --- Locate interpreter ---
         interpreter = which_interpreter('python')
         if interpreter is None:
             env_key = 'CODING_AGENT_PY_BIN'
@@ -209,7 +169,6 @@ class TraceExecution(Tool):
                 hint=f'Set the {env_key} environment variable to point to the interpreter.',
             )
 
-        # --- Resolve focus_file ---
         focus_abs = ''
         if focus_file:
             try:
@@ -221,12 +180,11 @@ class TraceExecution(Tool):
                     hint='Provide a focus_file path that exists in the project.',
                 )
 
-        # --- Resolve target or prepare snippet ---
         script_path: str | None = None
         tmp_file: str | None = None
 
         if target and is_module:
-            script_path = target  # module name passed verbatim; the interpreter resolves it from cwd
+            script_path = target
         elif target:
             try:
                 resolved = resolve_existing_file(root, target)
@@ -238,7 +196,6 @@ class TraceExecution(Tool):
                 )
             script_path = str(resolved)
         else:
-            # Snippet path: write to a temp file outside the project tree.
             fd, tmp_path = tempfile.mkstemp(
                 suffix=_SNIPPET_SUFFIX, prefix='trace_execution_',
             )
@@ -258,14 +215,11 @@ class TraceExecution(Tool):
                     hint='The snippet content may be invalid.',
                 )
 
-        # --- Create artifacts directory ---
         artifact_dir = make_artifact_dir()
 
         try:
-            # --- Snapshot before ---
             before = snapshot_tree(root)
 
-            # --- Build result path and config ---
             result_path = os.path.join(artifact_dir, 'trace_result.json')
 
             config: dict[str, Any] = {
@@ -283,17 +237,14 @@ class TraceExecution(Tool):
                 bootstrap_path,
             ])
 
-            # --- Execute measured ---
             result = run_measured(cmd, str(root), timeout_seconds=timeout)
 
-            # --- Snapshot after ---
             after = snapshot_tree(root)
             mutation_line = ''
             if before is not None and after is not None:
                 created, deleted, changed = publish_snapshot_diff(before, after)
                 mutation_line = render_mutation_line(root, created, deleted, changed)
 
-            # --- Timeout path ---
             if result.timed_out:
                 stderr_tail = tail_lines(result.stderr)
                 lines = [
@@ -310,7 +261,6 @@ class TraceExecution(Tool):
                     hint='Try a longer timeout or a smaller program.',
                 )
 
-            # --- Check for result JSON ---
             if not os.path.isfile(result_path):
                 stderr_tail = tail_lines(result.stderr)
                 lines = [
@@ -328,7 +278,6 @@ class TraceExecution(Tool):
                     hint='Ensure the traced program terminates normally so the tracer can write its result JSON.',
                 )
 
-            # --- Read result JSON ---
             try:
                 with open(result_path, 'r', encoding='utf-8') as fh:
                     trace_result = json.load(fh)
@@ -346,7 +295,6 @@ class TraceExecution(Tool):
                     hint='The tracer produced a result file but it could not be parsed.',
                 )
 
-            # --- Render ---
             render_lines: list[str] = []
             render_lines.append(f'Interpreter: {interpreter}')
             render_lines.append(f'Wall time: {fmt_seconds(result.wall_s)}')
@@ -396,14 +344,12 @@ class TraceExecution(Tool):
                 render_lines.append('')
                 render_lines.append(mutation_line)
 
-            # --- Stdout/stderr tails ---
             stdout_tail = tail_lines(result.stdout)
             stderr_tail = tail_lines(result.stderr)
             streams = format_streams(stdout_tail, stderr_tail)
             render_lines.append('')
             render_lines.append(streams)
 
-            # --- Grounding line for nonzero exit ---
             if result.exit_code != 0:
                 render_lines.append('')
                 render_lines.append(
@@ -419,12 +365,10 @@ class TraceExecution(Tool):
             )
 
         finally:
-            # Clean up artifacts directory.
             try:
                 shutil.rmtree(artifact_dir)
             except OSError:
                 pass
-            # Clean up temp file if we created one.
             if tmp_file is not None:
                 try:
                     os.unlink(tmp_file)

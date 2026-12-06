@@ -37,7 +37,7 @@ class Lint(Tool):
             'path': {
                 'type': 'string',
                 'description': (
-                    'File or directory relative to the project root to lint. '
+                    'File or directory to lint: relative to the project root, or an absolute path inside it. '
                     'Defaults to the whole project when omitted.'
                 ),
             },
@@ -56,7 +56,7 @@ class Lint(Tool):
                 return ToolResult.err(str(exc), code='path-escapes-root')
 
             if not resolved.exists():
-                return ToolResult.err(f'{raw_path} does not exist.', code='not-found')
+                return ToolResult.err(f'{resolved} does not exist.', code='not-found')
 
             target_paths = [str(resolved)]
 
