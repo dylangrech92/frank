@@ -1,5 +1,3 @@
-"""Profile-hotspot tool: per-function CPU profiling for python, node, and php."""
-
 from __future__ import annotations
 
 import os
@@ -27,8 +25,6 @@ from tools._snapshot import publish_snapshot_diff, render_mutation_line, snapsho
 from tools.base import Tool
 from tools.result import ToolResult
 
-# Extension chosen for the temp file written from a user-provided snippet so
-# the interpreter picks the right parser. Mirrors the pattern in verify_scratch.
 _SNIPPET_SUFFIXES: dict[str, str] = {
     'python': '.py',
     'node': '.js',
@@ -36,24 +32,19 @@ _SNIPPET_SUFFIXES: dict[str, str] = {
 }
 
 
+def _by_tottime(edges: dict) -> list[tuple]:
+    return sorted(edges.items(), key=lambda kv: kv[1][2], reverse=True)
+
+
 def _render_python_hotspots(
     profile_path: str, top: int, focus: str | None,
 ) -> str:
-    """Render pstats output for the given profile file.
-
-    Returns a string containing the top-N table, and (if *focus* is given) the
-    callers/callees section for the named function.
-    """
-    # pstats.Stats builds .stats/.all_callees dynamically — typeshed doesn't
-    # declare them, so keep the variable untyped for the checker.
     stats: Any = pstats.Stats(profile_path)
     stats.sort_stats('tottime')
 
-    # Top-N rows of (ncalls, tottime, cumtime, file:line:name).
-    # pstats tuple: (cc, nc, tottime, cumtime, callers_dict).
     rows: list[tuple] = []
-    for func_key, (_cc, nc, tottime, cumtime, _callers) in stats.stats.items():
-        # func_key is (file, line, name).
+    for func_key in stats.fcn_list:
+        _cc, nc, tottime, cumtime, _callers = stats.stats[func_key]
         file_, line, name = func_key
         label = f'{file_}:{line}:{name}'
         rows.append((
@@ -77,14 +68,12 @@ def _render_python_hotspots(
             for match_key in matches:
                 m_file, m_line, m_name = match_key
                 m_label = f'{m_file}:{m_line}:{m_name}'
-                # Callers of this match.
                 callers_of = stats.stats[match_key][4]  # type: ignore[index]
                 lines.append(f'Callers of "{focus}" (from {m_label}):')
                 caller_rows: list[tuple] = []
-                for caller_key, call_data in callers_of.items():
+                for caller_key, call_data in _by_tottime(callers_of):
                     c_file, c_line, c_name = caller_key
                     c_label = f'{c_file}:{c_line}:{c_name}'
-                    # call_data is (cc, nc, tottime, cumtime).
                     caller_rows.append((
                         str(call_data[1]),
                         f'{call_data[2]:.4f}',
@@ -98,15 +87,13 @@ def _render_python_hotspots(
                 if caller_table:
                     lines.append(caller_table)
 
-                # Callees of this match.
                 stats.calc_callees()
                 callees_of = stats.all_callees.get(match_key, {})
                 lines.append(f'Callees of "{focus}" (from {m_label}):')
                 callee_rows: list[tuple] = []
-                for callee_key, call_data in callees_of.items():
+                for callee_key, call_data in _by_tottime(callees_of):
                     c_file, c_line, c_name = callee_key
                     c_label = f'{c_file}:{c_line}:{c_name}'
-                    # call_data is (cc, nc, tottime, cumtime).
                     callee_rows.append((
                         str(call_data[1]),
                         f'{call_data[2]:.4f}',
@@ -129,9 +116,6 @@ def _render_python_hotspots(
 def _render_node_hotspots(
     artifact_dir: str,
 ) -> list[dict]:
-    """Parse all *.cpuprofile files in *artifact_dir* and merge into a single
-    sorted list. Returns the merged list of dicts.
-    """
     import glob  # noqa: PLC0415 — stdlib, allowed here.
 
     files = sorted(glob.glob(os.path.join(artifact_dir, '*.cpuprofile')))
@@ -148,7 +132,6 @@ def _render_node_hotspots(
                 merged.append(item)
                 seen.add(key)
             else:
-                # Sum self/total/hits for duplicate function names.
                 for existing in merged:
                     if existing['function'] == key:
                         existing['self_s'] += item['self_s']
@@ -162,7 +145,6 @@ def _render_node_hotspots(
 def _render_node_table(
     merged: list[dict], top: int,
 ) -> str:
-    """Render the merged V8 profile data into a fixed-width table."""
     rows: list[tuple] = []
     for item in merged:
         rows.append((
@@ -178,9 +160,6 @@ def _render_node_table(
 def _render_php_hotspots(
     artifact_dir: str, top: int,
 ) -> str:
-    """Parse the cachegrind output file in *artifact_dir* and render the
-    top-N table ranked by self Time.
-    """
     import glob  # noqa: PLC0415
 
     files = sorted(glob.glob(os.path.join(artifact_dir, 'cachegrind.out.*')))
@@ -210,13 +189,6 @@ def _render_php_hotspots(
 
 
 class ProfileHotspots(Tool):
-    """Per-function CPU hotspot profiling for python, node, and php.
-
-    Profiles a target script (or snippet) and renders a top-N table of hot
-    functions with measured self/cumulative times.  Supports python (cProfile),
-    node (V8 --cpu-prof), and php (Xdebug cachegrind).
-    """
-
     name = 'profile_hotspots'
     description = (
         'Profiles a target script (or snippet) and renders a top-N table of '
@@ -287,22 +259,6 @@ class ProfileHotspots(Tool):
     }
 
     def run(self, **kwargs: Any) -> ToolResult:
-        """Execute the profile-hotspots tool.
-
-        Args:
-            language: One of 'python', 'node', 'php' (required).
-            target: Project-relative path to a script (optional).
-            snippet: Source code to profile (optional).
-            args: Arguments forwarded to the profiled program (optional).
-            is_module: Python only: run target with -m (optional).
-            focus: Python only: function name for callers/callees (optional).
-            top: Number of top functions to show (optional, default 15).
-            timeout: Max seconds to wait (optional, default 120).
-
-        Returns:
-            A ``ToolResult`` with the top-N hotspot table, stdout/stderr tails,
-            and any file mutations the profiled program produced.
-        """
         language_raw = kwargs.get('language')
         language = language_raw if isinstance(language_raw, str) else ''
         target_raw = kwargs.get('target')
@@ -320,7 +276,6 @@ class ProfileHotspots(Tool):
         timeout_raw = kwargs.get('timeout')
         timeout: int = timeout_raw if isinstance(timeout_raw, int) else 120
 
-        # --- Argument validation ---
         if language not in ('python', 'node', 'php'):
             return ToolResult.err(
                 f'language must be one of: python, node, php. Got {language!r}.',
@@ -372,7 +327,6 @@ class ProfileHotspots(Tool):
 
         root = Path.cwd()
 
-        # --- Locate interpreter ---
         interpreter = which_interpreter(language)
         if interpreter is None:
             env_key = {
@@ -386,12 +340,11 @@ class ProfileHotspots(Tool):
                 hint=f'Set the {env_key} environment variable to point to the interpreter.',
             )
 
-        # --- Resolve target or prepare snippet ---
         script_path: str | None = None
         tmp_file: str | None = None
 
         if target and is_module:
-            script_path = target  # module name passed verbatim; the interpreter resolves it from cwd
+            script_path = target
         elif target:
             try:
                 resolved = resolve_existing_file(root, target)
@@ -403,7 +356,6 @@ class ProfileHotspots(Tool):
                 )
             script_path = str(resolved)
         else:
-            # Snippet path: write to a temp file outside the project tree.
             suffix = _SNIPPET_SUFFIXES.get(language, '')
             fd, tmp_path = tempfile.mkstemp(suffix=suffix, prefix='profile_hotspots_')
             try:
@@ -421,14 +373,11 @@ class ProfileHotspots(Tool):
                     code='bad-arguments',
                     hint='The snippet content may be invalid.',
                 )
-        # --- Create artifacts directory ---
         artifact_dir = make_artifact_dir()
 
         try:
-            # --- Snapshot before ---
             before = snapshot_tree(root)
 
-            # --- Build command ---
             if language == 'python':
                 if is_module:
                     cmd = shlex.join([
@@ -451,7 +400,7 @@ class ProfileHotspots(Tool):
                 ] + args)
                 artifact_pattern = os.path.join(artifact_dir, '*.cpuprofile')
 
-            else:  # php
+            else:
                 xdebug_status = php_xdebug_status(interpreter)
                 if xdebug_status == 'missing':
                     return ToolResult.err(
@@ -471,17 +420,14 @@ class ProfileHotspots(Tool):
                 cmd = shlex.join(php_args + args)
                 artifact_pattern = os.path.join(artifact_dir, 'cachegrind.out.*')
 
-            # --- Execute measured ---
             result = run_measured(cmd, str(root), timeout_seconds=timeout)
 
-            # --- Snapshot after ---
             after = snapshot_tree(root)
             mutation_line = ''
             if before is not None and after is not None:
                 created, deleted, changed = publish_snapshot_diff(before, after)
                 mutation_line = render_mutation_line(root, created, deleted, changed)
 
-            # --- Timeout path ---
             if result.timed_out:
                 stderr_tail = tail_lines(result.stderr)
                 lines = [
@@ -498,7 +444,6 @@ class ProfileHotspots(Tool):
                     hint='Try a longer timeout or a smaller program.',
                 )
 
-            # --- Check for artifact ---
             import glob as _glob  # noqa: PLC0415
             if language == 'python':
                 has_artifact = os.path.isfile(artifact_pattern)
@@ -524,7 +469,6 @@ class ProfileHotspots(Tool):
                     hint='Ensure the profiled program terminates normally so the profiler can write its output.',
                 )
 
-            # --- Render profile data ---
             lines: list[str] = []
             lines.append(f'Language: {language}')
             lines.append(f'Interpreter: {interpreter}')
@@ -545,7 +489,7 @@ class ProfileHotspots(Tool):
                     'approximate, unlike python/php exact counts.'
                 )
 
-            else:  # php
+            else:
                 table = _render_php_hotspots(artifact_dir, top)
                 lines.append(table)
 
@@ -553,14 +497,12 @@ class ProfileHotspots(Tool):
                 lines.append('')
                 lines.append(mutation_line)
 
-            # --- Stdout/stderr tails ---
             stdout_tail = tail_lines(result.stdout)
             stderr_tail = tail_lines(result.stderr)
             streams = format_streams(stdout_tail, stderr_tail)
             lines.append('')
             lines.append(streams)
 
-            # --- Grounding line for nonzero exit ---
             if result.exit_code != 0:
                 lines.append('')
                 lines.append(
@@ -576,12 +518,10 @@ class ProfileHotspots(Tool):
             )
 
         finally:
-            # Clean up artifacts directory.
             try:
                 shutil.rmtree(artifact_dir)
             except OSError:
                 pass
-            # Clean up temp file if we created one.
             if tmp_file is not None:
                 try:
                     os.unlink(tmp_file)

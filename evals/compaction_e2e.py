@@ -1,48 +1,3 @@
-"""End-to-end check of mid-turn compaction on the real turn loop (stub LLM).
-
-Drives ``agent.handle_user_message`` with a scripted stub whose responses
-report a real ``prompt_tokens`` figure, the gate's only input. Each scenario runs
-in a throwaway project (chdir'd so tool paths resolve; cwd restored after).
-
-Fold mid-edit (the failure this design fixes: after a fold the model could not
-see anything it read, re-read in a loop, and the turn was force-finalized):
-
-  1. read ``target.py``; 2. read ``other.py`` with a response at the cap, so the
-  gate folds before the next call; 3. re-read ``target.py``; 4. edit it using
-  the text it just read; 5. answer. Asserts:
-
-  a. exactly one hand-over call; it read the task, the first read's call
-     arguments and its full result, and NOT the newest round;
-  b. the first request after the fold is exactly [system, task, hand-over,
-     newest round] — the first read's result is gone, the newest is verbatim;
-  c. the re-read's result is visible in the next request (the amnesia bug);
-  d. the edit landed on disk, no call was blocked, and the gate did not fire
-     again on the count from before the fold;
-  e. the task is still the second message in the last request, after a steer;
-  f. between folds the request only grows at the end (prompt-cache prefix).
-
-Folds again: a later response at the cap in the same turn folds a second time
-(the gate re-arms from each response).
-
-Stall after a fold: the stream dies on the first call after a fold; the retry
-does not fold again on the count from before the fold.
-
-Rejected request: the provider rejects one request as too long; the turn folds,
-re-sends the post-fold layout, and completes.
-
-Nothing left to fold: the provider keeps rejecting; the turn ends with the
-over-cap answer after one hand-over, never a raise or a hang.
-
-Recovery bound: with a fold that always claims progress, the turn ends after
-``_FOLD_RECOVERY_LIMIT`` folds in a row without a successful call.
-
-Hand-over fails: the hand-over call raises; the fallback stands in and the turn
-completes.
-
-Exits 0 on success, prints ``FAIL [...]`` lines and exits 1 otherwise. Runs with
-the repo root on ``sys.path`` and touches no repo files.
-"""
-
 from __future__ import annotations
 
 import contextlib
@@ -87,6 +42,12 @@ def _final():
     return lambda: ChatResponse(text=FINAL, tool_calls=[], prompt_tokens=1000)
 
 
+def _empty():
+    from llm import ChatResponse
+
+    return lambda: ChatResponse(text="", tool_calls=[], prompt_tokens=1000)
+
+
 def _raise_overcap():
     from llm import OverCapError
 
@@ -107,7 +68,6 @@ def _handover_ok(seen: list):
 
 
 def _run(script, summarizer, mode: str = "code"):
-    """Run one turn; return (answer, client, stderr text, target.py afterwards)."""
     disable_memory_hooks()
     import agent
     import tools.registry as registry
@@ -146,6 +106,7 @@ def _text(messages) -> str:
 
 
 def check_fold_mid_edit() -> list[str]:
+    from compaction import HANDOVER_PROMPT
     from session_context import _HANDOVER_FRAME
 
     seen: list = []
@@ -154,26 +115,30 @@ def check_fold_mid_edit() -> list[str]:
         _call("read_file", {"path": "other.py"}, prompt_tokens=_cap()),
         _call("read_file", {"path": "target.py"}),
         _call("edit_file", {"path": "target.py", "search": "'OLD-7731'", "replace": "'NEW-7731'"}),
+        _empty(),
         _final(),
     ]
     answer, client, err, target = _run(script, _handover_ok(seen))
     failures: list[str] = []
 
-    # a. the hand-over read everything up to the newest round, and not that round
     if len(seen) != 1:
         return [f"expected exactly 1 hand-over call, got {len(seen)}"]
-    material = _text(seen[0])
-    for needle, why in (
-        (TASK, "the task"),
-        ('"path": "target.py"', "the first read's call arguments"),
-        ("TARGET_ONLY_MARKER", "the first read's full result"),
-    ):
-        if needle not in material:
-            failures.append(f"hand-over input is missing {why} ({needle!r})")
+    handover_request = seen[0]
+    if handover_request[:-1] != client.requests[1]:
+        failures.append("the hand-over request does not start with exactly the previous request")
+    if handover_request[-1] != {"role": "user", "content": HANDOVER_PROMPT}:
+        failures.append(f"the hand-over request ends with {handover_request[-1]!r}, not the hand-over prompt")
+    material = _text(handover_request)
+    calls = [c for m in handover_request for c in (m.get("tool_calls") or [])]
+    if TASK not in material:
+        failures.append("hand-over input is missing the task")
+    if not any('"path": "target.py"' in str(c) or "'path': 'target.py'" in str(c) for c in calls):
+        failures.append("hand-over input is missing the first read's call arguments")
+    if "TARGET_ONLY_MARKER" not in material:
+        failures.append("hand-over input is missing the first read's full result")
     if "OTHER_ONLY_MARKER" in material:
         failures.append("hand-over input contains the newest round, which must stay verbatim")
 
-    # b. first post-fold request: [system, task, hand-over, newest round]
     post = client.requests[2]
     roles = [m.get("role") for m in post]
     if roles != ["system", "user", "user", "assistant", "tool"]:
@@ -188,11 +153,9 @@ def check_fold_mid_edit() -> list[str]:
     if "TARGET_ONLY_MARKER" in _text(post):
         failures.append("the folded read's result is still in the post-fold request")
 
-    # c. the re-read after the fold is visible to the model
     if len(client.requests) < 4 or "TARGET_ONLY_MARKER" not in _text(client.requests[3]):
         failures.append("the re-read after the fold is not visible in the next request")
 
-    # d. the edit landed and nothing was blocked
     if "NEW-7731" not in target:
         failures.append("the edit did not land on disk")
     if "blocked" in err.lower() and "exact arguments" in err:
@@ -202,14 +165,12 @@ def check_fold_mid_edit() -> list[str]:
     if not str(answer).endswith(FINAL):
         failures.append(f"turn did not complete with the scripted answer: {answer!r}")
 
-    # e. the task is still message 1 after a steer landed in this turn
     last = client.requests[-1]
     if not any(m.get("steer") for m in last):
         failures.append("no steer reached the last request — the anchor check proves nothing")
     if last[1].get("content") != TASK:
         failures.append("after a steer, message 1 is no longer the task")
 
-    # f. between folds the request only grows at the end
     for i in range(2, len(client.requests) - 1):
         a, b = client.requests[i], client.requests[i + 1]
         if b[: len(a)] != a:
@@ -305,7 +266,7 @@ def check_recovery_bound() -> list[str]:
     saved = compaction.fold
     folds = {"n": 0}
 
-    def always_progress(_session, _client):
+    def always_progress(_session, _client, _tool_schemas=None):
         folds["n"] += 1
         return True
 
@@ -358,7 +319,7 @@ def main() -> int:
     ):
         try:
             failures = fn()
-        except Exception as exc:  # a raised exception is itself a failure
+        except Exception as exc:
             failures = [f"raised {type(exc).__name__}: {exc}"]
         for f in failures:
             print(f"FAIL [{label}]: {f}", file=sys.stderr)

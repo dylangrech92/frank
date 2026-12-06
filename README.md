@@ -18,7 +18,7 @@ Python 3.10+ is required. Dependencies are managed with [uv](https://docs.astral
 uv sync
 ```
 
-This creates a `.venv` and installs the pinned dependencies from the committed `uv.lock`: `requests`, `mcp`, `psutil` and `playwright` for the agent itself, plus the `dev` group (`pyyaml`) that the evaluation harness needs to parse tool output back. Run the agent with `uv run python main.py --mode <mode>`, or activate `.venv` and run `python main.py --mode <mode>` directly — see [Run directly from the CLI](#3b-run-directly-from-the-cli) for the available modes.
+This creates a `.venv` and installs the pinned dependencies from the committed `uv.lock`: `requests`, `mcp`, `psutil` and `playwright` for the agent itself; `onnxruntime`, `onnx`, `numpy`, `transformers`, `huggingface-hub` and `sqlite-vec` for local embeddings (semantic memory recall and `web_search` provider routing); `ddgs` for the `web_search` DuckDuckGo fallback; plus the `dev` group (`pyyaml`) that the evaluation harness needs to parse tool output back. Run the agent with `uv run python main.py --mode <mode>`, or activate `.venv` and run `python main.py --mode <mode>` directly — see [Run directly from the CLI](#3b-run-directly-from-the-cli) for the available modes.
 
 `verify` mode additionally needs a Chromium build. Install it once into the repo's own `.browsers/` directory (where the browser session looks for it, rather than the user-global Playwright cache):
 
@@ -28,15 +28,14 @@ uv run python scripts/install_browsers.py
 
 Every other mode runs without it.
 
+The first embedding call downloads the `Alibaba-NLP/gte-modernbert-base` ONNX model (about 600 MB) to `~/.cache/coding_agent/models/`; set `CODING_AGENT_EMBED_MODEL` to an existing `model.onnx` to skip the download.
+
 Optional packages (the agent degrades gracefully without each one):
 
 | Package | What it enables |
 |---|---|
 | `tiktoken` | Accurate token counting (falls back to chars/4) |
-| `sqlite-vec` | Vector search for memory recall (falls back to FTS-only) |
-| `onnxruntime` + `numpy` | Local embeddings model for semantic memory (falls back to FTS-only) |
 | `trafilatura` | Clean HTML extraction for `web_read` |
-| `ddgs` | DuckDuckGo search for `web_search` |
 
 ### 2. Configure
 
@@ -134,18 +133,17 @@ Frank treats every IDE operation as an LLM-driveable tool. Every launch declares
 
 **Tool categories:**
 - **Navigation**: `find_symbol` (name search, plus `action=` for definition / references / implementations / type_definition / hover), `call_hierarchy`, `document_symbols`
-- **Editing**: `write_file` (create/new or full overwrite), `edit_file` (targeted search/replace), `rename_symbol`, `code_actions`, `format`, `move_file`
+- **Editing**: `write_file` (create/new or full overwrite), `edit_file` (targeted search/replace), `delete_file`
 - **Terminal**: `run_command`, `read_output`, `stop_process`
 - **Testing**: `run_tests`, `verify_scratch`
 - **Debugging** (DAP): `set_breakpoint`, `debug_start`, `debug_control`, `debug_inspect`, `debug_stop`
 - **Profiling**: `profile_command`, `profile_hotspots`, `profile_memory`, `trace_execution`
 - **Browser** (Playwright, `verify` mode): `navigate`, `snapshot`, `click`, `fill`, `press`, `hover_element`, `select_option`, `scroll`, `wait_for`, `screenshot`, `console_logs`, `network_requests`, `http_request`, `handle_dialog`, `report`
 - **Web**: `web_search`, `web_read`
-- **Memory**: `remember`, `recall`, `forget`, `record`
-- **Search**: `find` (ripgrep), `find_files`, `list_files`
+- **Search**: `grep` (ripgrep regex), `find_files`, `list_files`
 - **Harness feedback**: `report_issue` (log a tool or harness failure for the maintainer)
 
-**Per-project memory** lives in `<project>/.coding_agent/memory.db` — a SQLite store with vector search (sqlite-vec) and full-text search (FTS5). It records knowledge atoms (facts anchored to code with content hashes for staleness detection), plus a typed graph of decisions, rules, specs, and pivots. A local `gte-modernbert-base` ONNX model provides embeddings offline; if it can't load, recall degrades to FTS-only.
+**Per-project memory** lives in `<project>/.coding_agent/memory.db` — a SQLite store with vector search (sqlite-vec) and full-text search (FTS5). It records knowledge atoms (facts anchored to code with content hashes for staleness detection), plus a typed graph of decisions, rules, specs, and pivots. The harness fills it automatically: an orientation brief before a task and a consolidation pass after it. A local `gte-modernbert-base` ONNX model provides embeddings offline; if it can't load, recall degrades to FTS-only.
 
 **Session transcripts** are full-fidelity JSON arrays of native OpenAI messages, stored under `<project>/.coding_agent/sessions/`. An advisory lock prevents concurrent writes to the same transcript. Sessions can be resumed with `--session <id>`.
 

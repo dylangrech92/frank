@@ -10,6 +10,13 @@ dependencies = [
     # verify mode drives a real browser; the Playwright sync API is the whole
     # runtime behind runtime/browser.py and every tools/browser_*.py tool.
     "playwright>=1.49",
+    "ddgs>=9.16.1",
+    "onnxruntime>=1.24.3",
+    "onnx>=1.23.2",
+    "numpy>=2.2.6",
+    "transformers>=5.20.2",
+    "huggingface-hub>=2.6.0",
+    "sqlite-vec>=0.1.9",
 ]
 
 [dependency-groups]

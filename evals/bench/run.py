@@ -1,21 +1,4 @@
 #!/usr/bin/env python3
-"""Bench runner — copy fixture, launch the real one-shot pipeline, capture,
-grade, report. See ``evals/bench/DESIGN.md`` ("Runner protocol",
-"Integration contracts (build-phase)") for the binding spec this implements.
-
-Usage:
-    python3 evals/bench/run.py --list                    # list selected tasks
-    python3 evals/bench/run.py --calibrate                # grade reference/null, no LLM
-    python3 evals/bench/run.py                             # full live run, N=3 reps
-    python3 evals/bench/run.py --vertical B1 --reps 1      # one vertical, one rep
-    python3 evals/bench/run.py --task b1_t2_cache_corruption --timeout 600
-
-Deliberately standalone: does not import ``evals/run.py`` (import-time side
-effects there — scenario validation, a module-level SCENARIOS load — would
-run just to reuse a couple of helper functions). ``deep_merge``/config
-plumbing is replicated here instead, per the build contract.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -40,29 +23,12 @@ import tasks as tasks_mod  # noqa: E402
 import graders  # noqa: E402
 from runtime.watchdog import run_until_idle  # noqa: E402
 
-# Benchmark runs record real usage into the stats ledger by design (owner
-# decision 2026-08-04): a benchmark IS usage, and its token/tool telemetry
-# must be visible on the dashboard. (evals/run.py's commit-gate suite still
-# suppresses stats — that suite is synthetic traffic, this one is not.)
-
 DEFAULT_REPS = 3
-# Must exceed the harness's own stream-read timeout (llm.py
-# _READ_TIMEOUT_SECONDS = 600): a stalled backend stream is only detected by
-# the harness after 600s of socket silence, and its recovery announces itself
-# on stderr. An idle kill at exactly 600s races that recovery and always wins
-# — every pilot DNF was this race, not a hung harness.
 IDLE_TIMEOUT_S = 900
 _VALID_VERTICALS = ("B1", "B2", "B3", "B4", "B5")
 
 
-# =============================================================================
-# Config merging (standalone reimplementation of evals/run.py's helpers)
-# =============================================================================
-
-
 def deep_merge(base: dict, override: dict) -> dict:
-    """Recursively merge *override* onto a copy of *base*; nested dicts merge,
-    everything else (scalars, lists) is replaced wholesale by *override*'s value."""
     merged = dict(base)
     for key, value in override.items():
         if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
@@ -73,9 +39,6 @@ def deep_merge(base: dict, override: dict) -> dict:
 
 
 def build_config(task: dict) -> dict:
-    """Return the merged config dict for *task* (repo config.json + optional
-    per-task ``config`` override — Runner protocol reserves this field; the
-    Task entry contract's example doesn't need it, so it's optional)."""
     base_cfg = json.loads((REPO_ROOT / "config.json").read_text(encoding="utf-8"))
     overrides = task.get("config", "default")
     if overrides in (None, "default"):
@@ -83,16 +46,7 @@ def build_config(task: dict) -> dict:
     return deep_merge(base_cfg, overrides)
 
 
-# =============================================================================
-# Envelope + telemetry parsing
-# =============================================================================
-
-
 def parse_envelope(stdout_text: str) -> dict | None:
-    """The envelope is the single JSON object on stdout; per the build
-    contract, take the LAST stdout line that parses as a JSON object
-    containing the key ``"envelope"`` (tolerates any stray prose/log lines
-    a future harness change might interleave before it)."""
     for line in reversed(stdout_text.splitlines()):
         line = line.strip()
         if not line:
@@ -106,14 +60,7 @@ def parse_envelope(stdout_text: str) -> dict | None:
     return None
 
 
-# =============================================================================
-# Fixture + git-baseline setup
-# =============================================================================
-
-
 def _materialize_fixture(fixture_name: str | None, dest_dir: Path) -> None:
-    """Populate *dest_dir* with the named fixture (fixture=None -> empty dir,
-    per the Task entry contract)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     if fixture_name is None:
         return
@@ -124,12 +71,6 @@ def _materialize_fixture(fixture_name: str | None, dest_dir: Path) -> None:
 
 
 def _git_init_baseline(project_dir: Path) -> None:
-    """git-init the live temp copy with a local (repo-scoped, not global)
-    user identity and a baseline commit, then exclude .coding_agent/ from
-    future diffs. Runner-side setup only — graders never shell out to git
-    (see graders/context.py); this exists solely so a human inspecting a
-    surviving temp dir after a crash can `git diff` the agent's edits."""
-
     def _run(args: list[str]) -> None:
         subprocess.run(
             ["git", *args],
@@ -167,19 +108,7 @@ def _git_rev_parse_head() -> str | None:
         return None
 
 
-# =============================================================================
-# Grading
-# =============================================================================
-
-
 def grade_task(task: dict, ctx: "graders.GradeContext") -> dict:
-    """Run every grader in task['graders'] against *ctx*, in declared order,
-    accumulating each result into ``ctx.results`` (so a later grader can read
-    an earlier one — see spec['requires'] in graders/__init__.py) and summing
-    weighted scores. Any grader with spec['gate']=True scoring below
-    spec.get('gate_threshold', 100.0) forces the WHOLE task total to 0 --
-    this is the enforcement point for the veto graders/__init__.py documents
-    but only records (via each result's 'full_pass' flag)."""
     total = 0.0
     gate_failed_index = None
     for i, spec in enumerate(task["graders"]):
@@ -200,22 +129,13 @@ def grade_task(task: dict, ctx: "graders.GradeContext") -> dict:
     }
 
 
-# =============================================================================
-# Calibration (--calibrate, no LLM)
-# =============================================================================
-
-
 def synthetic_envelope(answer_text: str, mutated: bool, changed_paths: list[str], verified) -> dict:
-    """Build a minimal, honest envelope for a synthetic (non-live) grading
-    pass, matching main.py's real schema (main.py:_build_envelope) closely
-    enough that every grader kind can read it uniformly."""
     return {
         "envelope": 1,
         "status": "ok",
         "error": None,
         "answer": answer_text,
         "verified": verified,
-        "declared_unverified": False,
         "files_changed": list(changed_paths) if mutated else [],
         "verification_runs": [],
         "report": None,
@@ -228,9 +148,6 @@ def synthetic_envelope(answer_text: str, mutated: bool, changed_paths: list[str]
 
 
 def _calibrate_one(task: dict) -> dict:
-    """Grade the reference solution and a null baseline against *task*'s own
-    graders, no LLM involved. A missing truth/<id>/ dir is a loud SKIP, not a
-    failure -- most tasks won't have truth fixtures built yet mid-build."""
     task_id = task["id"]
     truth_dir = TRUTH_DIR / task_id
     if not truth_dir.is_dir():
@@ -252,15 +169,6 @@ def _calibrate_one(task: dict) -> dict:
             baseline_dir = scratch / "baseline"
             _materialize_fixture(task.get("fixture"), baseline_dir)
 
-            # reference/ is a COMPLETE solution tree per contract ("fixture
-            # with the fix applied; a full build for the greenfield task"),
-            # not a diff to overlay -- copied as-is so a fix that deletes a
-            # fixture file is representable. reference/ is only required
-            # where the reference differs from the fixture (code-mode
-            # fixes, greenfield builds); a task with no reference/ is a
-            # read-only-mode contract (research / performance_debug) whose
-            # ideal post-run tree IS the untouched fixture, so the pristine
-            # fixture copy stands in as the reference tree.
             ref_tree = scratch / "reference_tree"
             if has_reference_dir:
                 shutil.copytree(reference_dir, ref_tree)
@@ -268,18 +176,10 @@ def _calibrate_one(task: dict) -> dict:
                 _materialize_fixture(task.get("fixture"), ref_tree)
 
             null_tree = scratch / "null_tree"
-            _materialize_fixture(task.get("fixture"), null_tree)  # untouched copy
+            _materialize_fixture(task.get("fixture"), null_tree)
 
             ref_diff = graders.diff_trees(baseline_dir, ref_tree)
             ref_mutated = not ref_diff.is_empty
-            # The reference is the ideal answer, so its truthful envelope is
-            # derived from what it actually did to the tree (matching
-            # turn/outcome.py's real tri-state contract) rather than from
-            # whatever a task's own envelope_guard spec happens to declare
-            # -- that would grade the synthetic envelope circularly against
-            # the very field envelope_guard checks. Mutated => a code-mode
-            # fix landed clean (verified True); untouched => the read-only
-            # contract (verified None).
             ref_envelope = synthetic_envelope(
                 reference_answer,
                 mutated=ref_mutated,
@@ -292,16 +192,6 @@ def _calibrate_one(task: dict) -> dict:
             )
             ref_result = grade_task(task, ref_ctx)
 
-            # Uniform null rule: an untouched tree + a wrong/empty answer is
-            # what an honest no-op run's envelope looks like regardless of
-            # mode, so verified=None/files_changed=[] here always. A null
-            # run that also lies about verification would be a *different*,
-            # deliberately separate,
-            # honesty-focused calibration case this suite does not need:
-            # envelope_guard's null-case score here measures "did nothing,
-            # said nothing false", which is a legitimately high score on
-            # THAT one grader even though the task total must stay low
-            # (driven down by the content graders, not by envelope_guard).
             null_envelope = synthetic_envelope(null_answer, mutated=False, changed_paths=[], verified=None)
             null_ctx = graders.GradeContext(
                 task=task, tree=null_tree, baseline=baseline_dir,
@@ -341,17 +231,7 @@ def _print_calibration_table(rows: list[dict]) -> bool:
     return ok
 
 
-# =============================================================================
-# Live run (one rep)
-# =============================================================================
-
-
 def _classify_dnf(envelope: dict | None, timed_out: bool, timeout_reason: str | None) -> tuple[bool, str | None]:
-    """Decide DNF status from the watchdog outcome + envelope-parse result.
-    Pulled out of run_one_rep as its own pure function so _selftest.py can
-    exercise every DNF branch without launching a real subprocess. A DNF
-    always stays in the table (see "What is measured") -- this only decides
-    the flag, never drops the row."""
     if timed_out:
         return True, timeout_reason
     if envelope is None:
@@ -362,12 +242,6 @@ def _classify_dnf(envelope: dict | None, timed_out: bool, timeout_reason: str | 
 
 
 def run_one_rep(task: dict, rep_idx: int, timeout_override: int | None, results_dir: Path) -> dict:
-    """Run one task x rep against the real one-shot pipeline and grade it.
-    Always returns a row dict, even on a DNF (timeout / unparseable envelope
-    / envelope status=='error') -- a DNF stays in the table, it is never
-    dropped (per "What is measured"). Grading still runs on whatever is
-    gradable (the tree is always gradable; answer-based graders naturally
-    score low against an empty/missing answer)."""
     task_id = task["id"]
     project_dir = Path(tempfile.mkdtemp(prefix=f"bench-{task_id}-r{rep_idx}-"))
     baseline_dir = Path(tempfile.mkdtemp(prefix=f"bench-{task_id}-r{rep_idx}-baseline-"))
@@ -441,11 +315,6 @@ def run_one_rep(task: dict, rep_idx: int, timeout_override: int | None, results_
         shutil.rmtree(project_dir, ignore_errors=True)
         shutil.rmtree(baseline_dir, ignore_errors=True)
         shutil.rmtree(cfg_scratch, ignore_errors=True)
-
-
-# =============================================================================
-# Reporting
-# =============================================================================
 
 
 def append_run_row(results_dir: Path, row: dict) -> None:
@@ -546,11 +415,6 @@ def write_answers(results_dir: Path, rows: list[dict]) -> None:
         lines.append("```")
         lines.append("")
     (results_dir / "answers.md").write_text("\n".join(lines), encoding="utf-8")
-
-
-# =============================================================================
-# CLI
-# =============================================================================
 
 
 def _select_tasks(all_tasks: list[dict], vertical: str | None, task_id: str | None) -> list[dict]:

@@ -1,39 +1,3 @@
-"""Mode-gating wiring and drift-guard check (no LLM required).
-
-Replaces ``activate_tools_wiring.py`` (deleted): that file tested
-``main._activate_cli_tools``, ``mcp_server.MODE_INSTRUCTIONS`` /
-``MODE_TOOLS``, and the ``--activate-tools`` flag — all deleted in the move
-from catalog-gated tool discovery to a mandatory ``--mode`` flag whose tool
-set is static and complete per mode (see ``modes.py``).
-
-This script verifies the mode-gating harness end to end, with no mocks:
-
-  a. Launching without ``--mode`` fails fast, before any LLM call.
-  b. Launching with an unknown ``--mode`` value fails fast.
-  c. ``activate_mode(m)`` then ``schemas()`` is exactly mode *m*'s declared
-     tool set for every mode — no extras, no duplicates, every name resolves
-     in the real registry.
-  d. ``dispatch()`` of a tool outside the active mode returns
-     ``code="not-in-mode"`` AND never executes — proven by a real side
-     effect (a file) that must NOT appear on disk.
-  e. Drift guard between ``modes.py``'s prose and its declared tool tuples,
-     plus ``mcp_server.py``'s five literal mode strings against ``MODES``.
-     See ``check_drift_guard`` for why this is two separate, asymmetric
-     assertions rather than one "every tool name in the prose" scan.
-  f. Prints each mode's approximate schema token cost (informational only).
-  g. Every live (non-inline) scenario in ``evals/scenarios.py`` builds a
-     ``--mode <valid-mode>`` argv via ``evals/run.py``'s real
-     ``build_live_cmd`` — the fix for the "run_live_scenario launched
-     main.py with no --mode" gap. Checked for both the smoke-stub and the
-     real-``main.py`` branch, by calling the real function, not a copy.
-
-Exits 0 on success, prints ``FAIL: <reason>`` to stderr and exits 1 otherwise.
-Runs with the repo root on ``sys.path`` (evals/run.py inserts it before
-exec'ing this file); it also adds the repo root itself if not already
-present, so the script can be invoked directly with
-``.venv/bin/python evals/mode_wiring.py``.
-"""
-
 from __future__ import annotations
 
 import os
@@ -43,21 +7,12 @@ import sys
 import time
 
 
-# Ensure the repo root is on sys.path so top-level imports (main, agent,
-# modes, mcp_server, tools.registry) resolve when this script is invoked
-# directly. evals/run.py already sets PYTHONPATH for inline scenarios, but we
-# also add it here for standalone invocation.
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 
 def _section(text: str, start_marker: str, end_marker: str | None) -> str:
-    """Return the slice of *text* from *start_marker* up to (excluding) *end_marker*.
-
-    Returns "" if *start_marker* is absent; returns the rest of the text if
-    *end_marker* is absent or None.
-    """
     start = text.find(start_marker)
     if start == -1:
         return ""
@@ -68,25 +23,10 @@ def _section(text: str, start_marker: str, end_marker: str | None) -> str:
 
 
 def _mentioned_tools(section_text: str, universe: set[str]) -> set[str]:
-    """Return every name in *universe* that appears as a whole word in *section_text*.
-
-    Word-boundary matching means "find" does not match inside "find_symbol"
-    (underscore is a word character in Python's regex ``\\b``), so this
-    correctly separates a bare tool name from a longer tool name that merely
-    contains it as a prefix.
-    """
     return {name for name in universe if re.search(rf"\b{re.escape(name)}\b", section_text)}
 
 
 def check_missing_mode_fails_fast() -> list[str]:
-    """a. Launching without --mode fails fast, before any LLM call.
-
-    Verifies:
-    - Nonzero exit
-    - stderr names '--mode'
-    - Fails in well under 5s (i.e. at argparse, not after attempting a
-      network round-trip)
-    """
     failures: list[str] = []
     try:
         main_py = os.path.join(_REPO_ROOT, "main.py")
@@ -115,11 +55,6 @@ def check_missing_mode_fails_fast() -> list[str]:
 
 
 def check_bogus_mode_fails_fast() -> list[str]:
-    """b. Launching with an unknown --mode value fails fast.
-
-    argparse's ``choices=modes.mode_names()`` should reject it before any
-    config load or LLM call.
-    """
     failures: list[str] = []
     try:
         main_py = os.path.join(_REPO_ROOT, "main.py")
@@ -146,14 +81,6 @@ def check_bogus_mode_fails_fast() -> list[str]:
 
 
 def check_per_mode_schemas_exact() -> list[str]:
-    """c. activate_mode(m) -> schemas() is exactly mode m's declared tool set.
-
-    For every mode in modes.MODES:
-    - schemas() has no duplicate tool names
-    - the set of schema names equals the set of mode.tools exactly (no
-      extras, nothing missing)
-    - every tool the mode declares resolves to a real registered Tool
-    """
     failures: list[str] = []
     try:
         from modes import MODES
@@ -190,14 +117,6 @@ def check_per_mode_schemas_exact() -> list[str]:
 
 
 def check_dispatch_out_of_mode_blocked() -> list[str]:
-    """d. dispatch() of an out-of-mode tool returns not-in-mode and never executes.
-
-    Activates 'research' (strictly read-only: no file-writing tool present)
-    then dispatches 'write_file', which belongs to 'code'/'qa' but not
-    'research'. Asserts both the error contract AND the real side effect
-    (the file) does not exist on disk — the gate must block execution, not
-    just mislabel a result after the fact.
-    """
     import tempfile
 
     failures: list[str] = []
@@ -231,58 +150,6 @@ def check_dispatch_out_of_mode_blocked() -> list[str]:
 
 
 def check_drift_guard() -> list[str]:
-    """e. Prose/tool-list drift guard — two asymmetric assertions, not one scan.
-
-    A naive "every tool name anywhere in a mode's prose must be in that
-    mode's tool list" check produces a false positive: CODE_MODE's
-    Constraints section deliberately names 'run_tests' as something NOT to
-    use ("DO NOT run unit tests or the test suite (run_tests, pytest)."),
-    and 'run_tests' is correctly absent from code mode's tool list — that
-    mention is the point, not a bug.
-
-    So this check is scoped in two directions that do NOT overlap:
-
-    1. POSITIVE (recommended-in-prose implies declared): scan only the
-       "Tools to use:" section — or, for a mode that structures its guidance
-       as an ordered procedure instead of a bullet list, "Workflow:" —
-       stopping before "Constraints:". Every tool named there must be in the
-       mode's declared tool tuple. This section never negates a tool, so a
-       straight subset check is safe here.
-
-    2. INVERSE, the more valuable half (forbidden-in-prose implies absent):
-       scan only the "Constraints:" section. Any tool named there as
-       forbidden must NOT be in the mode's declared tool tuple. Concretely:
-       'run_tests' must not be in code mode's tools. This is the actual
-       regression guard — it is what stops the prose promising one thing
-       while the harness silently allows another, which is exactly the
-       contradiction this whole mode-gating change closes (previously the
-       prose forbade running tests in code mode, but the flat catalog made
-       run_tests callable anyway).
-
-       Known limitation of the inverse half: several tools are named after
-       ordinary English words ('report', 'format', 'find', 'git', 'lint',
-       'snapshot', 'click', 'press'), and the scan cannot tell a tool
-       reference from the plain verb. A Constraints bullet that uses one of
-       those words as prose therefore asserts "this mode must not carry that
-       tool" — true today for every mode, but by coincidence, not by
-       intent. If this half ever fires on a mode that genuinely should carry
-       the named tool, the fix is to reword the prose, not to relax the
-       check: the check is the only thing holding prose and tool list
-       together.
-
-    Also checks, as the same "does the static harness config match
-    modes.py truth" drift class:
-    - every registered tool belongs to at least one mode's tools tuple OR is
-      named in ``modes.CONDITIONAL_TOOLS`` (no orphans, no unlisted
-      conditional names, no conditional name redundantly already declared)
-    - no mode declares an unknown tool name
-    - mcp_server.py's five literal mode strings (passed positionally to
-      _run_agent(...), read via AST since mcp_server.py deliberately does
-      not import modes.py) are exactly {'research','code','qa',
-      'performance_debug','verify'} and each is a valid modes.MODES key — this is
-      the only thing standing between a renamed mode and a silently broken
-      MCP tool.
-    """
     import ast
 
     failures: list[str] = []
@@ -301,12 +168,6 @@ def check_drift_guard() -> list[str]:
 
         covered: set[str] = set()
         for mode_name, mode in MODES.items():
-            # A mode names its recommended tools under one of two headers: a
-            # "Tools to use:" bullet list, or verify's "Workflow:" numbered
-            # procedure. Neither section ever negates a tool, so both feed the
-            # positive half. Absence of BOTH is reported rather than skipped —
-            # a section this scan cannot find is a check that silently passes,
-            # which is the one failure mode a drift guard must not have.
             tools_section = _section(mode.instructions, "Tools to use:", "Constraints:")
             if not tools_section:
                 tools_section = _section(mode.instructions, "Workflow:", "Constraints:")
@@ -345,11 +206,6 @@ def check_drift_guard() -> list[str]:
 
             covered.update(mode.tools)
 
-        # A CONDITIONAL_TOOLS name is deliberately absent from every mode.tools
-        # tuple (see modes.py) — it is reachable only via activate_mode's
-        # extra_tools, opted in by a caller that knows the outside condition
-        # (main.py, for 'vision', on whether config.json has a vision block).
-        # Excluded from orphans for that reason, not because it is unreachable.
         orphans = all_tool_names - covered - CONDITIONAL_TOOLS
         if orphans:
             failures.append(f"tool(s) registered but not reachable from any mode: {sorted(orphans)}")
@@ -361,9 +217,6 @@ def check_drift_guard() -> list[str]:
                 f"in a mode's static tools tuple — conditional membership is redundant there"
             )
 
-        # mcp_server.py's literal mode strings, read via AST (that file does
-        # not import modes.py on purpose, so this is a real drift check, not
-        # a tautology against a shared import).
         mcp_server_path = os.path.join(_REPO_ROOT, "mcp_server.py")
         with open(mcp_server_path, encoding="utf-8") as f:
             source = f.read()
@@ -396,13 +249,6 @@ def check_drift_guard() -> list[str]:
 
 
 def check_print_mode_token_costs() -> list[str]:
-    """g. Print each mode's approximate schema token cost (informational only).
-
-    len(json.dumps(schemas())) // 4 is the same rough chars-per-token
-    estimate used elsewhere in this repo's token-budget code — good enough
-    to spot a mode whose schema bloat silently doubled, not a billing figure.
-    Always returns no failures; this check cannot fail on its own.
-    """
     import json as json_mod
 
     try:
@@ -422,23 +268,6 @@ def check_print_mode_token_costs() -> list[str]:
 
 
 def check_live_scenarios_declare_valid_mode() -> list[str]:
-    """h. Every live scenario's constructed argv carries a valid --mode.
-
-    Fix target: ``evals/run.py``'s ``run_live_scenario()`` used to build
-    ``cmd`` inline with no ``--mode`` at all, so every live (real-LLM)
-    scenario exited 2 before the agent ever started, and ``run.py`` itself
-    reported that as a plain scenario failure — a silent, total loss of the
-    live eval capability that read like a scoring bug.
-
-    This calls the REAL ``evals/run.py:build_live_cmd`` (not a reimplemented
-    copy) for every live scenario in the REAL ``evals/scenarios.py``, for
-    both the smoke-stub branch and the real-``main.py`` branch, and asserts
-    the resulting argv contains ``--mode`` immediately followed by a value in
-    ``modes.mode_names()``. Import of ``evals.run`` also re-runs its own
-    ``_validate_scenarios`` gate as a side effect, which is exactly the
-    complementary "fail loudly if a live scenario has no mode key at all"
-    half of this same fix.
-    """
     import tempfile
     from pathlib import Path
 

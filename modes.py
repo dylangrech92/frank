@@ -1,12 +1,3 @@
-"""Mode definitions: each launch of the agent declares exactly one.
-
-A mode fixes the exact tool set placed in the request ``tools`` array (full
-schemas, from turn 0) and the instruction block prepended to the system
-message. There is no tool discovery: the tools named here, plus whatever
-``CONDITIONAL_TOOLS`` the launcher opts into (see below), are the complete
-toolset for that mode, and nothing else is ever callable.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -21,131 +12,91 @@ class Mode:
     tools: tuple[str, ...]
 
 
-# Tools that exist in every mode's *reach* but not in any mode's static
-# ``tools`` tuple above — membership depends on something outside modes.py
-# entirely, so it cannot be baked into a fixed-at-import-time tuple. Today
-# this is exactly one tool: ``vision``, gated on whether config.json carries a
-# ``vision`` block (tools/vision.py, config.Config.vision). A caller opts a
-# name in via ``activate_mode(name, extra_tools=(...))``; leaving extra_tools
-# empty (the default) is what keeps a config with no vision block byte-
-# identical to a build that never shipped the tool. Recorded here so the
-# drift guard (evals/mode_wiring.py's orphan check) knows a name absent from
-# every mode.tools tuple is this, deliberately, and not a registered tool no
-# mode can ever reach.
 CONDITIONAL_TOOLS: frozenset[str] = frozenset({"vision"})
 
 
-# Tools available in every mode. Memory tools (recall/remember/record/forget)
-# are included deliberately even in research: the orientation seed and
-# consolidation already write .coding_agent/memory.db unconditionally in every
-# mode, so excluding the explicit tools from research would remove the
-# model's manual memory channel while the automatic writes continued — a
-# false read-only guarantee. "Read-only" means the user's project tree, not
-# the agent's own sidecar database.
-#
-# report_issue is in every mode for the same reason: any mode's tools can fail,
-# so the channel for reporting a failure has to exist wherever the failure can
-# happen. It writes only to the install-dir issue log, never the project tree.
 _COMMON_TOOLS: tuple[str, ...] = (
     "read_file",
-    "find",
+    "grep",
     "find_files",
     "list_files",
     "find_symbol",
-    "recall",
-    "remember",
-    "record",
-    "forget",
+    "web_read",
     "report_issue",
 )
 
 RESEARCH_MODE = """\
 [MODE: RESEARCH — READ-ONLY INVESTIGATION]
 
-You are operating in research mode.  Gather information about the codebase and
-report findings.  This is strictly read-only.
+Gather information about the codebase and report findings.  This mode is
+strictly read-only: you observe the project and its history, you never change
+them.
 
 Tools to use:
-- find_symbol to locate a name.  The same tool answers the follow-up question
-  about a symbol it found: action="definition" / "references" /
-  "implementations" / "type_definition" / "hover".
-- call_hierarchy to trace the calls into or out of a function.
-- find for content search, find_files for filename search.
-- read_file to inspect specific ranges once you have located a symbol.
-- document_symbols for file outlines.
-- lint, find_dead_code, and get_diagnostics for read-only reports on style
-  issues, unreachable code, and compiler/LSP diagnostics.
+- find_symbol and call_hierarchy to locate a name and trace its callers,
+  definitions and references; grep and find_files to search; read_file and
+  document_symbols to read.
+- lint and get_diagnostics for read-only reports.
+- run_command for read-only shell work: git history (git log, git show,
+  git blame, git diff) and reading files outside the project tree.
 - web_search / web_read for external documentation.
 
 Constraints:
-- DO NOT create, modify, move, or delete any files.
-- DO NOT run tests or execute project code.
-- Ground every claim in what you actually observed — cite file paths.
+- READ-ONLY.  Never create, modify, move, or delete a file, and never run a
+  command that does: no output redirection into files, no in-place edits
+  (sed -i), no installs, and no git command that changes the repository or
+  working tree (commit, checkout, switch, reset, restore, stash, clean, merge,
+  rebase, pull, push).
+- DO NOT run tests or start the project's code.
 
-Return a clear, structured natural-language summary of your findings.
+Return a structured summary of your findings, each cited as path:line.
 [end: MODE]\
 """
 
 CODE_MODE = """\
 [MODE: CODE — IMPLEMENT CHANGES]
 
-You are operating in code mode.  Make precise, minimal code changes to satisfy
-the task.
+Make precise, minimal code changes that satisfy the task.
 
 Tools to use:
-- write_file to write a new file or fully overwrite an existing one (creates
-  missing parents), edit_file for a unique targeted search/replace change,
-  create_folder for new directories, delete_file to remove files.
-- rename_symbol for type-aware cross-file renames.
-- code_actions for quick-fixes, organize-imports, and refactors.
-- move_file to rename/move files (imports auto-update).
-- format after structural changes.
-- git for status/diff/branch/commit operations on the project's repository.
-- run_command for builds, type checks, and scripts (NOT for running tests) —
-  use background=true for long-running commands, with read_output and
-  stop_process as its companions to poll output and terminate it.
-- verify_scratch for a throwaway snippet outside the project tree to confirm
-  your change actually works — use it after every mutation.
+- edit_file for targeted changes, write_file for new or fully rewritten files,
+  delete_file to remove one.
+- run_command for builds, type checks, scripts and git.
+- verify_scratch to confirm the finished change works, with a throwaway
+  snippet that runs outside the project tree.
 
-Lint and LSP diagnostics surface automatically after each edit — resolve every
-diagnostic your edits introduce and state the final diagnostics status.
+Lint and LSP diagnostics are attached to the result of each edit. Resolve every
+diagnostic your edits introduce.
 
 Constraints:
-- DO NOT run unit tests or the test suite (run_tests, pytest).  The orchestrator
-  runs tests separately via the test tool.
-- Touch only what the task requires — no scope creep, no unrelated refactors.
+- Never add verification or repro code to a production file, or repurpose its
+  `if __name__ == "__main__"` block.
+- No scope creep and no unrelated refactors.
 
 Return a file-change list: every file you changed with a one-line "what changed
-and why" summary.
+and why", and the final diagnostics status.
 [end: MODE]\
 """
 
 QA_MODE = """\
 [MODE: QA — TEST AND DEBUG]
 
-You are operating in QA mode.  Verify code correctness by running tests and
-debugging failures.  This is observe-and-report.
+Verify code correctness by running tests and debugging failures.  This is
+observe-and-report.
 
 Tools to use:
-- run_tests to run the test suite with structured per-test pass/fail output.
-- run_command to run specific commands (builds, type checks, scripts) and
-  observe their output — use background=true for long-running commands, with
-  read_output and stop_process as its companions to poll output and terminate
-  it.
-- verify_scratch for throwaway verification snippets executed outside the
+- run_tests for the suite with per-test results; run_command for builds,
+  type checks and scripts; verify_scratch for throwaway snippets outside the
   project tree.
-- If a test fails and the cause is not obvious from the output, use the DAP
-  debugger: set_breakpoint / clear_breakpoint, debug_start, debug_control
-  (step_over / step_into / step_out / continue), debug_inspect (variables /
-  stack / evaluate), debug_stop.
+- When a failure's cause is not obvious from its output, the DAP debugger:
+  set_breakpoint, debug_start, debug_control, debug_inspect, debug_stop.
 
 Constraints:
 - DO NOT create, modify, or delete any project files.
-- Report what you observe — do not fix code here.  If a fix is needed, state
-  what should be changed and let the orchestrator delegate to code mode.
+- Do not fix code here.  If a fix is needed, state what should change.
 
-Return a clear summary: what passed, what failed, and the failure details (error
-messages, stack traces, assertion failures).
+Return what passed, what failed, and the failure details (error messages, stack
+traces, assertion failures).
 [end: MODE]\
 """
 
@@ -202,39 +153,27 @@ everything the caller needs to know belongs in its fields.
 PERFORMANCE_DEBUG_MODE = """\
 [MODE: PERFORMANCE_DEBUG — MEASURE AND LOCATE BOTTLENECKS]
 
-You are operating in performance-debug mode.  Measure how the project's code
-actually performs, find the bottlenecks, and report where improvements can be
-gained.  Measure first — never guess, and never optimize here.
+Measure how the project's code performs, find the bottlenecks, and report where
+improvements can be gained.  Measure first; never guess, and never optimize
+here.
 
 Tools to use:
-- profile_command to run any command under resource measurement: wall time,
-  user/sys CPU, peak RSS, and a sampled timeline of the whole process tree.
-  Use repeats=3 when you need stable wall times.
-- profile_hotspots for per-function CPU profiles — self/cumulative time and
-  call counts (Python cProfile, Node --cpu-prof, PHP Xdebug).  Use focus= to
-  expand one function's callers and callees.
-- profile_memory for allocation profiles — top allocation sites and peak
-  usage (Python tracemalloc, Node --heap-prof, PHP Xdebug memory events).
-- trace_execution (Python) for exact call counts, per-line hit counts in a
-  chosen file, and max stack depth — the tool for hidden iteration blow-ups
-  and deep recursion.
-- run_command for setup or observation commands that need no measurement
-  themselves (installing dependencies, checking a process is up) — use
-  background=true for long-running commands, with read_output and
-  stop_process as its companions to poll output and terminate it.
-- read_file / find_symbol to read the code behind every hotspot before you explain it.
+- profile_command for wall/CPU/RSS of a command (repeats=3 for stable wall
+  times); profile_hotspots for per-function CPU; profile_memory for allocation
+  sites; trace_execution (Python) for call and line counts.
+- run_command for setup that needs no measurement.
+- read_file / find_symbol to read the code behind every hotspot before you
+  explain it.
 
 Constraints:
-- DO NOT modify project files.  Profiled code may itself write files — the
-  tool results name any files a run touched; surface them.
-- Profile a bounded, realistic workload that exits on its own; state the
-  exact command or entry point you measured.
-- Ground every claim in measured numbers from a tool result — never claim a
-  bottleneck you did not observe.
+- DO NOT modify project files.  Profiled code may itself write files; the tool
+  results name them, so surface them.
+- Profile a bounded, realistic workload that exits on its own, and state the
+  exact command you measured.
 
-Return a performance report: what was measured (with wall/CPU/memory numbers),
-the ranked hotspots with their numbers, and concrete improvement opportunities
-tied to specific files and functions.
+Return a performance report: what was measured (wall/CPU/memory numbers), the
+ranked hotspots with their numbers, and concrete improvements tied to specific
+files and functions.
 [end: MODE]\
 """
 
@@ -247,9 +186,10 @@ MODES: dict[str, Mode] = {
             "call_hierarchy",
             "get_diagnostics",
             "lint",
-            "find_dead_code",
+            "run_command",
+            "read_output",
+            "stop_process",
             "web_search",
-            "web_read",
         ),
     ),
     "code": Mode(
@@ -260,16 +200,9 @@ MODES: dict[str, Mode] = {
             "call_hierarchy",
             "get_diagnostics",
             "lint",
-            "find_dead_code",
             "write_file",
             "edit_file",
-            "create_folder",
             "delete_file",
-            "move_file",
-            "rename_symbol",
-            "code_actions",
-            "format",
-            "git",
             "run_command",
             "read_output",
             "stop_process",
@@ -312,10 +245,6 @@ MODES: dict[str, Mode] = {
             "stop_process",
         ),
     ),
-    # verify is the only mode without the LSP cluster: it verifies a RUNNING
-    # system through a browser, not source code. It is also the only mode with a
-    # terminal tool — a successful `report` ends the turn (see turn/outcome.py),
-    # which is what makes the evidence gate binding rather than advisory.
     "verify": Mode(
         name="verify",
         instructions=VERIFY_MODE,
@@ -341,22 +270,10 @@ MODES: dict[str, Mode] = {
 
 
 def mode_names() -> list[str]:
-    """Return the sorted mode names — the source of argparse's ``--mode`` choices."""
     return sorted(MODES)
 
 
 def get_mode(name: str) -> Mode:
-    """Return the ``Mode`` registered under *name*.
-
-    Args:
-        name: A key of ``MODES``.
-
-    Returns:
-        The matching ``Mode``.
-
-    Raises:
-        ValueError: If *name* is not a known mode, naming the valid choices.
-    """
     try:
         return MODES[name]
     except KeyError:

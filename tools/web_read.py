@@ -1,5 +1,3 @@
-"""Web read tool: fetch a public http(s) URL behind the SSRF guard and return clean extracted text."""
-
 from __future__ import annotations
 
 import re
@@ -8,26 +6,25 @@ from urllib.parse import urlparse
 
 import requests
 
-from runtime.web import FetchBlocked, fetch_page
+from runtime.web import fetch_page
 from tools.base import Tool
 from tools.result import ToolResult
 
 
 class WebRead(Tool):
-    """Fetch a public http(s) URL and return its readable text content.
+    """Fetch an http(s) URL and return its readable text content.
 
-    HTML is cleaned via ``trafilatura`` when available (lazily imported).  Private
-    and internal addresses are blocked by the SSRF guard in :mod:`runtime.web`.
+    HTML is cleaned via ``trafilatura`` when available (lazily imported).
     """
 
     name = "web_read"
     description = (
-        "Fetch a public http(s) URL and return its readable text content "
-        "(HTML is cleaned and extracted). Private and internal addresses are blocked."
+        "Fetch an http(s) URL and return its readable text content "
+        "(HTML is cleaned and extracted)."
     )
     action = 'fetch the page'
     oversize_hint = 'request a more specific URL or section'
-    parallel_safe = True  # network only, no shared state
+    parallel_safe = True
     parameters: dict[str, Any] = {
         "type": "object",
         "properties": {
@@ -48,19 +45,6 @@ class WebRead(Tool):
     }
 
     def run(self, **kwargs: Any) -> ToolResult:
-        """Execute the web-read tool.
-
-        Args:
-            source: The http(s) URL to fetch and extract text from.
-            max_chars: Optional character cap (absolute cap 200000). When omitted,
-                the full extracted text is returned.
-
-        Returns:
-            A ``ToolResult`` with the extracted text or an error description.
-        """
-        # -------------------------------------------------------------------
-        # 1. Validate source
-        # -------------------------------------------------------------------
         raw_source = kwargs.get("source") if isinstance(kwargs.get("source"), str) else ""
 
         if not raw_source:
@@ -76,21 +60,13 @@ class WebRead(Tool):
                 code="bad-arguments",
             )
 
-        # -------------------------------------------------------------------
-        # 2. max_chars — only caps when the caller explicitly asks for it
-        # -------------------------------------------------------------------
         max_chars_raw = kwargs.get("max_chars")
         max_chars: int | None = None
         if isinstance(max_chars_raw, int) and max_chars_raw > 0:
             max_chars = min(max_chars_raw, 200000)
 
-        # -------------------------------------------------------------------
-        # 3. Fetch
-        # -------------------------------------------------------------------
         try:
             text, content_type = fetch_page(raw_source)
-        except FetchBlocked as exc:
-            return ToolResult.err(str(exc), code="ssrf-blocked")
         except requests.exceptions.SSLError as exc:
             return ToolResult.err(
                 f"TLS certificate verification failed: {exc}",
@@ -107,9 +83,6 @@ class WebRead(Tool):
                 code="web-error",
             )
 
-        # -------------------------------------------------------------------
-        # 4. Extraction
-        # -------------------------------------------------------------------
         is_html = "html" in content_type if content_type else False
         if not is_html and text.strip():
             is_html = text.strip().startswith("<")
@@ -117,7 +90,6 @@ class WebRead(Tool):
         extracted: str | None = None
         if is_html:
             try:
-                # Lazy import to avoid hard dependency on trafilatura
                 from trafilatura import extract as tra_extract  # type: ignore[import-not-found, no-redef]  # noqa: E501 pylint: disable=import-outside-toplevel
             except ImportError:
                 extracted = None
@@ -129,14 +101,8 @@ class WebRead(Tool):
         if extracted is not None:
             text = extracted
 
-        # -------------------------------------------------------------------
-        # 5. Normalize — collapse runs of 3+ newlines down to 2
-        # -------------------------------------------------------------------
         text = re.sub(r"\n{3,}", "\n\n", text).strip()
 
-        # -------------------------------------------------------------------
-        # 6. Empty result
-        # -------------------------------------------------------------------
         if not text:
             return ToolResult.ok(
                 f"no readable text content at {raw_source}",
@@ -145,9 +111,6 @@ class WebRead(Tool):
                 chars=0,
             )
 
-        # -------------------------------------------------------------------
-        # 7. Cap only when the caller explicitly requested max_chars
-        # -------------------------------------------------------------------
         truncation_marker = ""
         if max_chars is not None and len(text) > max_chars:
             text, actually_truncated = truncate_text_at(text, max_chars)
@@ -165,15 +128,6 @@ class WebRead(Tool):
 
 
 def truncate_text_at(text: str, limit: int) -> tuple[str, bool]:
-    """Return *(text[:limit], True)* if truncated, else *(text, False)*.
-
-    Args:
-        text: The text to potentially truncate.
-        limit: Maximum allowed length.
-
-    Returns:
-        A ``(truncated_text, was_truncated)`` tuple.
-    """
     if len(text) <= limit:
         return text, False
     return text[:limit], True

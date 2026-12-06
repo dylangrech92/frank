@@ -1,29 +1,3 @@
-"""The agent turn loop: dispatch rounds, the mutation bus, the lifecycle hooks.
-
-``handle_user_message`` is the public entry point that drives the
-read-eval-print cycle between a Session transcript and an LLMClient. A turn's
-mutable locals live in a per-turn ``_TurnState`` dataclass, and each iteration
-splits at one seam: ``turn.llm_call`` makes the single chat call behind the
-compaction gate, and ``_dispatch_round`` here runs whatever tool calls came
-back, under the guards that stop a round running away. How a turn ENDS — the
-no-tool-call gate cascade and the three give-up exits — lives in
-``turn.outcome``.
-
-What stays here besides the loop is what the loop cannot be lifted away from:
-the ``_TURN_MUTATIONS`` bus and the ``_mutate_tracker`` subscribed to it at
-import time (move that subscription somewhere nothing imports at module level
-and file tracking dies silently), plus the four lifecycle hooks — one of which
-drains the bus.
-
-Harness turn guidance issued from this file (the repeat-cap steer, the
-repro-before-edit steer, the no-failure-observed steer) is injected
-via ``Session.append_steer`` — a ``user``-role message flagged ``steer`` and
-content-prefixed with ``session.STEER_PREFIX`` (an explicit "automated message
-from the harness, NOT from the user" marker) — not as a plain user message, so the model,
-the compaction summarizer, and any transcript reader can all tell harness
-guidance from real human input.
-"""
-
 import base64
 import json
 import sys
@@ -59,42 +33,25 @@ from turn.guards import (
     _repeat_cap_block_count,
     _round_abandoned_result,
     _text_runaway_count,
-    _web_search_focus_check,
 )
 from turn.mutations import (
     _capture_preimage,
     _record_file_mutations,
     _scan_new_mutations,
 )
-from turn.steering import (
-    _BLOCKED_ROUND_STEER,
-    _BLOCKED_STREAK_CAP,
-    _NO_FAILURE_OBSERVED_STEER,
-    _REPRO_BEFORE_EDIT_STEER,
-)
+from turn.steering import _BLOCKED_ROUND_STEER, _BLOCKED_STREAK_CAP
 from turn.state import _TurnState
 from turn.verification import (
-    _maybe_arm_first_mutation_steer,
     _record_verification_run,
     _REPEAT_CALL_CAP,
     _VERIFICATION_TOOLS,
 )
 
 
-# =============================================================================
-# Extension hooks — four named lifecycle seams
-# =============================================================================
-
-# Module-level list tracking every mutation event since last ``diagnostics_inject_summary`` call.
 _TURN_MUTATIONS: list[dict] = []
 
 
 def _mutate_tracker(event: dict) -> None:
-    """Record a mutation event with its pre-mutation publish baseline.
-
-    Args:
-        event: A mutation event dict with at least ``kind`` and ``path`` keys.
-    """
     record = dict(event)
     try:
         from diagnostics import STORE
@@ -108,31 +65,12 @@ def _mutate_tracker(event: dict) -> None:
     _TURN_MUTATIONS.append(record)
 
 
-# Per-session flag for the graph-memory usage nudge (H5) — fires at most once per
-# session, keyed by id(session).
-_GRAPH_MEMORY_NUDGE_FIRED: dict[int, bool] = {}
-
-
 from tools import _sandbox
 
 _sandbox.subscribe_mutations(_mutate_tracker)
 
 
 def diagnostics_snapshot():
-    """Capture the diagnostics baseline for a round, before any call dispatches.
-
-    The counterpart to ``_lint_pre_snapshot``: whatever the language servers had
-    already reported at this moment is pre-existing project noise, and only what
-    appears *after* it belongs to this round's edits. Taken before dispatch
-    rather than per-mutation because a file the model never touched can still be
-    broken by an edit elsewhere, and that has to stay visible.
-
-    Returns:
-        A multiset from ``STORE.snapshot_issues``, or ``None`` when the store is
-        unreachable -- which ``diagnostics_inject_summary`` treats as "nothing to
-        compare against", suppressing injection entirely rather than falling back
-        to an unattributable project-wide total.
-    """
     try:
         from diagnostics import STORE
 
@@ -143,32 +81,6 @@ def diagnostics_snapshot():
 
 
 def diagnostics_inject_summary(session: Session, baseline) -> None:
-    """After a tool-mutation turn, append the LSP diagnostics delta via session.
-
-    Imports are performed lazily inside the function to avoid circular module
-    imports at load time.
-
-    The flow is:
-        1.  Take accumulated mutation events and clear the list.
-        2.  For each event whose kind is ``created``, ``changed`` or ``renamed``,
-            check that a running LSP server serves the file's language and that
-            the URI is in ``MANAGER._open_docs`` (i.e. an open document).
-            Collect all such URIs.
-        3.  Poll STORE until every collected URI has appeared in the diagnostics
-            store, up to a 2-second deadline.
-        4.  Call ``STORE.summary(baseline)`` and, when non-None, append the
-            formatted string to the last tool-result message via
-            ``session.amend_last_tool_result``.
-
-    Args:
-        session: Active ``Session`` holding the conversation transcript.
-        baseline: This round's pre-dispatch snapshot from
-            ``diagnostics_snapshot``. ``None`` suppresses injection.
-    """
-    # Drain first and unconditionally: these events belong to the round that just
-    # ended, so carrying them into the next one would attribute this round's
-    # mutations to the next round's calls. Every early return below happens after
-    # the list is already clear.
     events = list(_TURN_MUTATIONS)
     _TURN_MUTATIONS.clear()
 
@@ -189,7 +101,7 @@ def diagnostics_inject_summary(session: Session, baseline) -> None:
             kind = event.get("kind")
             path_val = event.get("path", "")
 
-            if kind not in ("created", "changed", "renamed"):
+            if kind not in ("created", "changed"):
                 continue
 
             if manager is None:
@@ -221,15 +133,6 @@ def diagnostics_inject_summary(session: Session, baseline) -> None:
 
 
 def orientation_maybe_seed(session: Session) -> None:
-    """Task-start memory orientation injection seam.
-
-    Delegates to the orientation module, which builds a code-anchored brief --
-    the zero-LLM derived project skeleton personalised to this turn's task,
-    plus anchored knowledge atoms and graph decisions/specs recalled by a
-    task-relative query -- and stashes it on ``session._orientation_block`` for
-    injection by the orientation context provider. Never persisted to the
-    transcript. Never raises.
-    """
     try:
         import memory.orientation as orientation
 
@@ -239,24 +142,11 @@ def orientation_maybe_seed(session: Session) -> None:
 
 
 def consolidation_maybe_extract(session: Session, client: LLMClient) -> None:
-    """End-of-turn consolidation: hand this turn's diff + transcript tail to the
-    off-thread consolidation writer, which reconciles it into durable, anchored
-    knowledge atoms (and, when warranted, graph decisions/pivots).
-
-    Non-blocking: snapshots exactly what ``consolidation.consolidate`` needs --
-    this turn's ``files_changed`` and a copy of the recent transcript tail --
-    and hands it to the background writer queue, then returns immediately so
-    the REPL prompt never stalls on the LLM call. The same queue is drained
-    (not re-invoked) by ``main.session_end_jobs`` at teardown, so a session's
-    final turn is guaranteed to finish before the process exits without being
-    consolidated twice.
-    """
     try:
         import memory.consolidation as consolidation
     except Exception:
         return
 
-    # Emit the outcome of any PRIOR consolidation pass that has since completed.
     last = consolidation.pop_last_run()
     if last is not None:
         print(
@@ -276,87 +166,18 @@ def consolidation_maybe_extract(session: Session, client: LLMClient) -> None:
         print(f"consolidation-enqueue-error: {exc}", file=sys.stderr)
 
 
-# The fourth hook — over-cap handling — lives in ``turn.llm_call``, which owns the
-# compaction gate and the OverCapError retry that seam belongs to. It surfaces
-# here as the over-cap exit in the ``handle_user_message`` contract below.
-
-# =============================================================================
-# Helpers
-# =============================================================================
-
-
-def _maybe_graph_memory_nudge(session: Session, state: "_TurnState") -> None:
-    """H5 — graph-memory usage nudge, fired at most once per session.
-
-    When this turn's mutations spanned 3+ distinct paths with no
-    record(kind='decision'/'spec') call, append a one-line reminder to the last
-    tool result already in the transcript (the same append mechanism
-    diagnostics_inject_summary uses). Must run BEFORE ``session.append_assistant``
-    records this turn's answer, since ``amend_last_tool_result`` only touches
-    ``_messages[-1]`` when its role is "tool".
-    """
-    if (
-        len(state.mutated_paths) >= 3
-        and not state.record_decision_or_spec_called
-        and not _GRAPH_MEMORY_NUDGE_FIRED.get(id(session), False)
-    ):
-        _GRAPH_MEMORY_NUDGE_FIRED[id(session)] = True
-        print(ui.telemetry("graph-memory-nudge: fired"), file=sys.stderr)
-        session.amend_last_tool_result(
-            "\n\n[memory] This change spans several files. If a design "
-            "decision drove it, record it with record(kind='decision') so "
-            "future sessions inherit the reasoning."
-        )
-
-
 def _dispatch_sequential_call(
     session: Session,
     state: "_TurnState",
     call: ToolCall,
 ) -> tuple[ToolResult, str]:
-    """Dispatch one tool call on the sequential path, applying the per-call guards.
-
-    Echoes the call to stderr, snapshots the mutation log, the target file's
-    lint state, and its net-change pre-image before dispatch, applies the
-    loop-guard hard cap, then attributes any mutation events this specific call
-    produced (H1/S3 verification tracking, S4 files_changed accounting via
-    ``_record_file_mutations``, and the I2 reactive lint-delta).
-
-    The hard cap refuses an identical call once it has repeated
-    ``_REPEAT_CALL_CAP`` times this turn (verification tools exempt — a
-    rebuild/retest cycle legitimately repeats). The count is maintained
-    post-render by ``_repeat_call_check``; here we ask ``_repeat_cap_block_count``
-    — the one enforcement reader, so ``_dispatch_round``'s parallel batch path
-    applies exactly the same cap rather than skipping it — for the tally of
-    *previous* identical calls, and block before dispatching, guaranteeing a
-    stuck no-op loop ends. A block increments ``state.blocked_streak`` (feeding
-    the escalation ladder in handle_user_message), while any real dispatch resets
-    it to 0 — consecutive blocks with no dispatch in between are the stuck
-    signal.
-
-    Returns ``(result, lint_suffix)`` — the dispatched (or blocked) ToolResult
-    and the reactive lint-delta suffix (empty unless a single-path write tool
-    introduced a lint regression). The caller runs the shared rendered-result
-    pipeline on the pair.
-    """
     lint_suffix = ""
     print(
         ui.tool_call(f"Tool call: {call.name}({json.dumps(call.arguments)})"),
         file=sys.stderr,
     )
-    # Snapshot before/after this specific call so a mutation event can be
-    # attributed to it (parallel_safe tools never mutate, so this tracking only
-    # needs the sequential path — see Tool.parallel_safe).
     pre_mutation_len = len(_TURN_MUTATIONS)
-    # I2 — reactive lint-delta injection: snapshot this call's target file's lint
-    # issues BEFORE dispatch (only for the single-path write tools in
-    # _LINT_TRACKED_TOOLS; None means "nothing to compare against", so no delta is
-    # ever appended).
     lint_pre = _lint_pre_snapshot(call, str(session.project_root))
-    # Net-change pre-image: capture the target file's turn-start state before this
-    # call writes, keyed to match its future files_changed entry. Harmless on
-    # read-only/non-path calls (they record nothing); files first mutated by
-    # run_command have no path argument here and stay unknown.
     _capture_preimage(state, call, str(session.project_root))
     _repeat_n = _repeat_cap_block_count(call.name, call.arguments, state.seen_calls)
     if _repeat_n is not None:
@@ -378,24 +199,13 @@ def _dispatch_sequential_call(
         )
     else:
         result = dispatch(call.name, call.arguments)
-        # A call that actually ran proves progress — clear the consecutive-block
-        # streak so a later block starts counting from zero again.
         state.blocked_streak = 0
     new_events = _TURN_MUTATIONS[pre_mutation_len:]
     if new_events:
         any_relevant, new_paths = _scan_new_mutations(new_events)
         if any_relevant:
-            # The turn's FIRST relevant mutation is detected before the paths are
-            # recorded below — both first-mutation verify steers arm at exactly
-            # this moment, keyed on what had (or had not) been run to observe the
-            # problem yet. The steers themselves are appended after the round's
-            # tool results in _dispatch_round (never between a tool_calls row and
-            # its results).
-            first_mutation = not state.mutated_paths
             state.needs_verification = True
             state.mutated_paths |= new_paths
-            if first_mutation:
-                _maybe_arm_first_mutation_steer(state)
             _record_file_mutations(state, call, new_events)
             resolved_call_path = _lint_resolve_call_path(
                 call, str(session.project_root)
@@ -408,25 +218,6 @@ def _dispatch_sequential_call(
 
 
 def _attach_screenshot(session: Session, image_path: str, call_id: str) -> None:
-    """Turn a captured PNG into transcript content, at the one seam that owns it.
-
-    The screenshot tool saves a file and reports its path in ``meta.image_path``;
-    what that path becomes for the model is decided here, and the decision is the
-    ``vision`` config block:
-
-    * **No vision provider** — the image is attached as pixels on a user-role
-      message and the main model sees it, exactly as before this block existed.
-    * **A vision provider** — the image is sent to THAT provider alone, in one
-      no-tools, no-history call, and only the returned TEXT is spliced into the
-      transcript (naming the saved path, so the description stays citable as
-      evidence). The main model drives the whole loop and never receives pixels,
-      which is what makes a text-only main model usable in verify mode.
-
-    Every failure — an unreadable file, a provider error, an empty description —
-    ends at the same place: a loud row telling the model the image is NOT
-    attached and NOT described. The one thing this must never do is let the model
-    believe it saw an image it never received.
-    """
     try:
         data = Path(image_path).read_bytes()
     except OSError as exc:
@@ -471,59 +262,13 @@ def _dispatch_round(
     response: ChatResponse,
     on_delta: Callable[[str], None] | None,
 ) -> None:
-    """Dispatch this response's tool calls and record their results.
-
-    Streams any intermediate assistant text once, dispatches the batch
-    (concurrently when every call is parallel_safe AND none is already at the
-    repeat cap, else sequentially via ``_dispatch_sequential_call`` with the
-    per-call guards: loop-guard hard cap, reactive lint-delta, and H1/H5/S4
-    mutation tracking), runs the shared rendered-result pipeline on each result
-    (oversize-result guard, loop-guard / repeat-call / web-search-focus steers,
-    reactive lint-delta suffix), appends each to the transcript, then injects any
-    LSP diagnostics this round introduced (a delta against a pre-dispatch
-    snapshot, so pre-existing project diagnostics are never reported as if this
-    round had caused them).
-
-    The round is itself bounded: once ``state.blocked_streak`` reaches
-    ``_BLOCKED_STREAK_CAP`` mid-batch, the remaining calls are never dispatched —
-    each gets a ``round-abandoned`` result row so the transcript stays
-    wire-legal, and the escalation ladder in ``handle_user_message`` ends the
-    turn as soon as this returns. Without that bound a single assistant message
-    carrying thousands of identical calls is walked in full before the ladder is
-    ever consulted (measured: 2,555 calls in one message, 2,497 of them blocked).
-
-    Two steers may be appended AFTER all tool results (never between an
-    assistant tool_calls message and its results, which would break the OpenAI
-    wire protocol), each riding the user role. Blocked-round steer: when this round refused at least one
-    call at the hard cap but has not yet hit the escalation cap — the model's only
-    remaining feedback that it is stuck. Reproduce-before-edit steer: when this
-    round produced the turn's first relevant file
-    mutation with zero verification runs so far — steering the model to reproduce
-    the reported problem before it keeps editing on assumption.
-    """
     calls = response.tool_calls
-    # Diagnostics delta pre-image: whatever the language servers have already
-    # reported BEFORE this round dispatches is pre-existing project noise, and
-    # only what appears after it is attributable to these calls.
     diag_baseline = diagnostics_snapshot()
-    # Intermediate assistant text on a tool-call iteration that did NOT stream
-    # is still worth surfacing; streamed text already reached the sink.
     if on_delta is not None and response.text:
         if state.streamed == 0:
             on_delta(response.text)
         on_delta("\n")
 
-    # Concurrent dispatch when the whole batch is read-only and thread-safe
-    # (see Tool.parallel_safe). Any unsafe or unknown tool in the batch forces
-    # the sequential path, preserving effect ordering.
-    #
-    # A batch that would breach the repeat cap takes the sequential path too, so
-    # its surplus calls meet the same block every other call meets: enforcement
-    # lives in _dispatch_sequential_call, which this branch skips entirely, and
-    # the branch then clears blocked_streak as proof of progress. Measured live,
-    # that combination let one turn issue the same read_file 102 times against a
-    # cap of 3 — and it is also why a burst arriving in a single message must be
-    # checked against the batch's own repeats, not just the turn's earlier ones.
     parallel_results: list[ToolResult] | None = None
     if (
         len(calls) > 1
@@ -539,35 +284,11 @@ def _dispatch_round(
             parallel_results = list(
                 pool.map(lambda c: dispatch(c.name, c.arguments), calls)
             )
-        # A completed parallel-safe batch never blocks and is real progress —
-        # clear any pending consecutive-block streak, same as a dispatch.
         state.blocked_streak = 0
 
     blocked_this_round = False
-    # (image_path, tool_call_id) for every screenshot captured this round,
-    # attached after the loop — see the queueing comment at the call site.
     pending_images: list[tuple[str, str]] = []
-    # Snapshot the one-shot first-mutation steer flags before the loop so the
-    # post-round block can tell whether THIS round is the one that flipped each
-    # (and so should append that steer). A no-op on every later round once fired.
-    repro_fired_before = state.repro_steer_fired
-    no_failure_fired_before = state.no_failure_steer_fired
     for i, call in enumerate(calls):
-        # In-round runaway bound. The hard cap refuses one call at a time, which
-        # bounds nothing when a single assistant message carries the whole loop:
-        # one measured turn arrived with 2,555 tool calls, 2,500 byte-identical,
-        # and every one was walked (2,497 blocked, a transcript row each) because
-        # the escalation ladder in handle_user_message only runs once this round
-        # RETURNS. So the round stops itself at the same cap the ladder uses, and
-        # the ladder then force-finalizes the turn on the very next statement
-        # after this function returns.
-        #
-        # Every remaining call still gets a result row: the wire protocol pairs
-        # one tool message to every id in the assistant's tool_calls, and a
-        # session is resumable, so a round that just stopped emitting would leave
-        # a transcript the next request cannot send. They are appended without
-        # dispatch, without the per-call guards, and without echoing each one to
-        # stderr — one telemetry line stands for the lot.
         if state.blocked_streak >= _BLOCKED_STREAK_CAP:
             remaining = calls[i:]
             print(
@@ -586,8 +307,6 @@ def _dispatch_round(
                 )
             break
 
-        # Only ever populated on the sequential path (parallel_safe tools never
-        # mutate, so there is nothing to lint-delta there).
         if parallel_results is not None:
             result = parallel_results[i]
             lint_suffix = ""
@@ -596,26 +315,12 @@ def _dispatch_round(
         if result.code == "loop-guard-blocked":
             blocked_this_round = True
 
-        # Terminal-tool exit (verify mode). Only an ACCEPTED report ends the
-        # turn: tools/report.py returns an error status when the evidence gate
-        # rejects the payload, and that must leave the turn running so the model
-        # can fix the verdict. The remaining calls in this batch are still
-        # dispatched — every id in the assistant's tool_calls needs its result
-        # row for the transcript to stay wire-legal — and handle_user_message
-        # ends the turn once this round returns.
         if call.name == "report" and result.status == "success":
             if state.terminal_report is None:
                 state.terminal_report = dict(call.arguments)
 
         if call.name in _VERIFICATION_TOOLS:
-            _record_verification_run(
-                state, call, result, str(session.project_root)
-            )
-        if call.name == "record" and str(call.arguments.get("kind", "")).strip().lower() in (
-            "decision",
-            "spec",
-        ):
-            state.record_decision_or_spec_called = True
+            _record_verification_run(state, call, result)
 
         rendered = render_tool_result(call.name, result)
         result, rendered = _guard_oversize_result(
@@ -626,9 +331,6 @@ def _dispatch_round(
             call.name, call.arguments, result, rendered, state.seen_calls,
             state.seen_renders, state.compactions, state.mutation_events,
         )
-        rendered, state.searches_without_read = _web_search_focus_check(
-            call.name, result, rendered, state.searches_without_read
-        )
         if lint_suffix:
             rendered = rendered + lint_suffix
 
@@ -636,11 +338,6 @@ def _dispatch_round(
 
         session.append_tool_result(call.id, call.name, rendered)
 
-        # Vision attachment (verify mode's screenshot tool). Queued, not appended
-        # here: the image rides a user-role message, and a user row landing
-        # between an assistant tool_calls entry and the rest of its results would
-        # break the OpenAI wire protocol. Same constraint the post-round steers
-        # below already respect.
         image_path = result.meta.get("image_path") if result.status == "success" else None
         if image_path:
             pending_images.append((str(image_path), call.id))
@@ -650,34 +347,9 @@ def _dispatch_round(
     for image_path, call_id in pending_images:
         _attach_screenshot(session, image_path, call_id)
 
-    # Post-round steers (blocked-round + the two first-mutation verify steers):
-    # all ride the user role and are appended HERE,
-    # after every tool result and diagnostics_inject_summary, so their user row
-    # lands after the last tool message and never between an assistant tool_calls
-    # entry and its results (which would break the OpenAI wire protocol). Each is
-    # driven by a flag settled during the loop above and fires at most once here.
-    #
-    # Blocked-round steer: this round refused a call at the hard cap but the streak has not yet
-    # reached the escalation cap (which handle_user_message enforces after this
-    # returns) — bounded at ~2 steers per turn.
     if blocked_this_round and 0 < state.blocked_streak < _BLOCKED_STREAK_CAP:
         session.append_steer(_BLOCKED_ROUND_STEER.format(n=_REPEAT_CALL_CAP))
-    # Reproduce-before-edit steer: the turn's first relevant file mutation just landed with zero
-    # verification runs so far — steer the model to reproduce before editing on.
-    if state.repro_steer_fired and not repro_fired_before:
-        session.append_steer(_REPRO_BEFORE_EDIT_STEER)
-    # No-failure-observed steer: the turn's first relevant file mutation just
-    # landed while every recorded run had passed on a bug-report task — steer the
-    # model to demonstrate the reported failure before "fixing" what it never saw
-    # fail. Mutually exclusive with the reproduce-before-edit steer above (see
-    # _maybe_arm_first_mutation_steer).
-    if state.no_failure_steer_fired and not no_failure_fired_before:
-        session.append_steer(_NO_FAILURE_OBSERVED_STEER)
 
-
-# =============================================================================
-# Main entry point
-# =============================================================================
 
 def handle_user_message(
     text: str,
@@ -687,101 +359,14 @@ def handle_user_message(
     compaction_cfg: dict | None = None,
     on_delta: Callable[[str], None] | None = None,
 ) -> str:
-    """Execute one agent turn in response to a user message.
-
-    The loop follows this contract exactly:
-
-    1. **setup** — append_user(text), orientation_maybe_seed(session).
-    2. **loop** (while True): assemble + chat + dispatch, until one of the three
-       turn-exit paths below settles ``answer`` and breaks. Each exit path has
-       already appended its final assistant text to the transcript and recorded
-       ``turn_report["answer"]`` before it breaks:
-       a. **over-cap exit** — ``_run_llm_with_compaction`` returns a string when
-          compaction cannot make the request fit (folds keep failing, or the
-          provider keeps rejecting it as too long). That give-up message is the
-          answer; the turn ends without retry.
-       b. **normal finalize exit** — a no-tool-call response clears the
-          empty-answer / H1 gate cascade in ``_finalize_answer``, which returns
-          the final text (optionally "[UNVERIFIED CHANGES] "-marked or the
-          "(no response from model)" placeholder). A bounced gate returns
-          ``None`` and the loop continues instead.
-       c. **blocked-loop escalation exit** — after ``_dispatch_round`` leaves
-          ``state.blocked_streak >= _BLOCKED_STREAK_CAP`` (the model kept
-          re-issuing a hard-cap-blocked call), ``_blocked_loop_giveup``
-          force-finalizes the turn with a plain-text give-up answer. The round
-          itself stops dispatching at that same cap, so this fires within one
-          round rather than only between rounds.
-       d. **narration-runaway exit** — the model sent identical prose on
-          ``_TEXT_RUNAWAY_CAP`` tool-bearing rounds, a loop the call-level
-          tallies cannot see; ``_text_loop_giveup`` force-finalizes the turn.
-          Checked before the assistant row is appended, so the looping row is
-          dropped rather than left in the transcript without tool results.
-       e. **terminal-tool exit** — verify mode's ``report`` tool was called and
-          its evidence gate ACCEPTED the payload, so the run's deliverable
-          exists; ``_report_finalize`` renders it as the answer and publishes the
-          structured verdict under ``turn_report["report"]``. A rejected report
-          is not an exit — the turn continues so the model can fix the verdict.
-    3. **single choke point** — after the loop breaks, the end-of-turn
-       consolidation hook (``consolidation_maybe_extract``) fires exactly once,
-       on EVERY exit path, so a turn force-finalized by (a)/(c)/(d) is mined into
-       durable memory just like a normally-finalized (b) turn. It runs after the
-       final answer / give-up message is settled and appended, so the transcript
-       tail it snapshots includes it.
-
-    Per no-tool-call round the assistant text is appended (append_assistant),
-    the H5 graph-memory nudge may fire, and the gate cascade runs; per tool-call
-    round each call is echoed to stderr, dispatched via the registry, its
-    rendered result stored, then diagnostics_inject_summary(session) runs before
-    the loop continues.
-
-    Args:
-        text: User message string to begin the turn with.
-        session: Active ``Session`` holding the conversation transcript.
-        client: An ``LLMClient`` instance for sending chat requests.
-        verbose: If True, prints the full assembled context lines (prefixed by
-            "assembled context") to stderr before each LLM call.
-        on_delta: Optional sink for assistant text as it is produced. When set,
-            the final answer is guaranteed to be delivered through it exactly
-            once — streamed fragment-by-fragment when the provider streams,
-            or as one whole-text call on the non-streaming fallback — followed
-            by a single ``"\\n"``. Intermediate assistant text on tool-call
-            iterations streams through it too. Callers that pass *on_delta*
-            must NOT print the returned string again. The one client.chat call
-            immediately after the S3 verify-gate bounce is always delivered
-            whole (never streamed fragment-by-fragment), since whether it
-            needs the "[UNVERIFIED CHANGES] " prefix can only be decided once
-            the full response is in hand.
-
-    Returns:
-        The final assistant text string — either a normal turn response, a
-        consolidation pass-through, the over-cap sentinel message, the
-        blocked-loop give-up message (the escalation ladder force-finalizing a
-        turn stuck at ``_BLOCKED_STREAK_CAP`` consecutive hard-cap blocks), the
-        narration-runaway give-up message (``_TEXT_RUNAWAY_CAP`` identical
-        assistant texts on tool-bearing rounds), or a
-        turn response prefixed with "[UNVERIFIED CHANGES] " when the S3 hard
-        verify gate bounced once and the follow-up answer still neither
-        verified the mutation nor declared it unverified.
-    """
     session.append_user(text)
     orientation_maybe_seed(session)
 
-    # S4 — per-turn structured result report for --json one-shot mode, exposed
-    # via ``session.turn_report`` so a caller (main.py) can build a result
-    # envelope even when this call raises before returning — whatever was
-    # accumulated up to the exception still reflects reality. ``answer`` holds
-    # the UNPREFIXED text (see _TurnState / _finalize_answer for the single-
-    # source-of-truth contract).
     turn_report: dict = {
         "files_changed": [],
         "verification_runs": [],
         "verified": None,
-        "declared_unverified": False,
         "answer": None,
-        # verify mode's structured verdict, published only by the terminal-tool
-        # exit (_report_finalize). Stays None on every other mode and on a verify
-        # turn that ended without an accepted report — an absent verdict is
-        # reported as absent, never guessed at from how the turn happened to end.
         "report": None,
         "usage": {"prompt_tokens": None, "completion_tokens": None, "llm_calls": 0},
     }
@@ -794,7 +379,6 @@ def handle_user_message(
         cap=compaction.compute_cap(window, comp_cfg),
         window=window,
         comp_cfg=comp_cfg,
-        user_message=text,
     )
 
     def _sink(piece: str) -> None:
@@ -803,26 +387,14 @@ def handle_user_message(
 
     delta_cb = _sink if on_delta is not None else None
 
-    # Every turn-exit path assigns ``answer`` and breaks to the single choke
-    # point below (the end-of-turn consolidation hook), so the turn is mined into
-    # memory exactly once regardless of which path finalized it. See this
-    # function's docstring for the four exit paths.
     answer: str
     while True:
-        # Recomputed every iteration for symmetry with the rest of the loop, but
-        # the result is constant for the life of the process: the active mode's
-        # tool set is fixed at launch (registry.activate_mode) and nothing
-        # mid-turn can add to or remove from it.
         tool_schemas = schemas()
 
-        # Compaction gate + one chat call (with OverCapError retry). Returns
-        # the give-up string when compaction is exhausted.
         outcome = _run_llm_with_compaction(
             session, client, state, tool_schemas, delta_cb, verbose, on_delta
         )
         if isinstance(outcome, str):
-            # Over-cap exit: the give-up message is already in the transcript /
-            # turn_report / on_delta.
             answer = outcome
             break
         response = outcome
@@ -831,32 +403,17 @@ def handle_user_message(
             response.tool_calls if response.tool_calls else None
         )
 
-        # Narration-runaway exit: the model has sent identical prose on
-        # _TEXT_RUNAWAY_CAP tool-bearing rounds. Neither call-level guard can see
-        # this — it re-narrates the same plan while varying its calls just enough
-        # to stay under the identical-call tally — so without this the turn runs
-        # until an external timeout. Checked BEFORE append_assistant so the
-        # looping tool_calls row never enters the transcript without the tool
-        # results the wire protocol demands, and only on tool-bearing rounds: a
-        # final answer echoing earlier narration is an ending, not a loop.
         if response.tool_calls:
             emissions = _text_runaway_count(response.text or "", state.seen_texts)
             if emissions:
                 answer = _text_loop_giveup(session, state, emissions, on_delta)
                 break
 
-        # H5 nudge must run before append_assistant records this turn's answer
-        # (it amends the last tool result, which append_assistant would displace).
-        if not response.tool_calls:
-            _maybe_graph_memory_nudge(session, state)
-
         session.append_assistant(
             response.text or "", tool_calls=tool_calls, reasoning=response.reasoning
         )
 
         if not response.tool_calls:
-            # No-tool-call gate cascade: bounce (empty-answer / H1) → loop again,
-            # or produce the final answer (S3 mark / placeholder) → break to exit.
             final = _finalize_answer(session, state, response, on_delta)
             if final is not None:
                 answer = final
@@ -865,28 +422,13 @@ def handle_user_message(
 
         _dispatch_round(session, state, response, on_delta)
 
-        # Terminal-tool exit: verify mode's `report` was accepted this round, so
-        # the run is over by contract — the verdict IS the deliverable and any
-        # further round would only invite the model to keep browsing after it
-        # already submitted. Checked before the escalation ladder because an
-        # accepted report is a completed run, not a stuck one.
         if state.terminal_report is not None:
             answer = _report_finalize(session, state, on_delta)
             break
 
-        # Escalation ladder: the model has re-issued a call the hard cap keeps
-        # refusing, ignoring both the block error and the blocked-round steer.
-        # Every further round is a wasted LLM round-trip that dispatches nothing,
-        # so force-finalize the turn instead of looping unbounded (observed live:
-        # the same call blocked hundreds of times until an external timeout).
         if state.blocked_streak >= _BLOCKED_STREAK_CAP:
             answer = _blocked_loop_giveup(session, state, on_delta)
             break
 
-    # Single choke point: mine this settled turn — its diff plus the
-    # transcript tail, now including the final answer / give-up message — into
-    # durable memory exactly once, on every exit path (normal finalize,
-    # blocked-loop escalation, over-cap). Force-finalized turns did real work
-    # too, so they must be consolidated, not silently dropped.
     consolidation_maybe_extract(session, client)
     return answer

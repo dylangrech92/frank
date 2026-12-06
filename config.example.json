@@ -12,9 +12,6 @@
     "model": "your-vision-model-name",
     "context_limit": 16000
   },
-  "git": {
-    "allow_destructive": false
-  },
   "test_runners": {},
   "compaction": {"reserve_ratio": 0.10, "reserve_min_tokens": 8000},
   "linters": {

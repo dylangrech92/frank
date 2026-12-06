@@ -1,23 +1,12 @@
-"""Lazy-loading ONNX text-embedding service using Alibaba-NLP/gte-modernbert-base.
-
-Produces 768-dimensional L2-normalized sentence embeddings via onnxruntime (CPU).
-Loading is lazy (first embed() call). Any failure sets _failed=True so that
-embed()/embed_batch() return None and the memory system falls back to FTS-only
-keyword search.
-"""
-
 import sys
+import threading
 
 
 _MODEL_ID = "Alibaba-NLP/gte-modernbert-base"
 _ONNX_FILENAME = "onnx/model.onnx"
-_MODEL_MAX_TOKENS = 8192  # ModernBERT positional cap
+_MODEL_MAX_TOKENS = 8192
 EMBED_DIM = 768
 
-
-# ---------------------------------------------------------------------------
-# Provider-fallback helpers
-# ---------------------------------------------------------------------------
 
 METAL_TEXTURE_LIMIT = 16384
 CPU_PROVIDER = "CPUExecutionProvider"
@@ -25,7 +14,6 @@ COREML_PROVIDER = "CoreMLExecutionProvider"
 
 
 def _model_fits_coreml(model_path, limit=METAL_TEXTURE_LIMIT):
-    """Return ``True`` if no ONNX initializer exceeds the 2-D texture ceiling."""
     import onnx
 
     m = onnx.load(str(model_path), load_external_data=False)
@@ -33,7 +21,6 @@ def _model_fits_coreml(model_path, limit=METAL_TEXTURE_LIMIT):
 
 
 def _choose_providers(model_path=None):
-    """Pick execution providers, dropping CoreML when the model is too wide."""
     import onnxruntime as ort
 
     providers = list(ort.get_available_providers())
@@ -46,7 +33,6 @@ def _choose_providers(model_path=None):
 
 
 def _build_session(model_path, providers):
-    """Create an ``ort.InferenceSession`` with single-CPU fallback."""
     import onnxruntime as ort
 
     opts = ort.SessionOptions()
@@ -58,13 +44,7 @@ def _build_session(model_path, providers):
         return ort.InferenceSession(str(model_path), sess_options=opts, providers=[CPU_PROVIDER])
 
 
-# ---------------------------------------------------------------------------
-# Pooling helpers
-# ---------------------------------------------------------------------------
-
-
 def _mean_pool(last_hidden_state, attention_mask):
-    """Mean-pool token embeddings over the sequence dimension."""
     import numpy as np
 
     mask = attention_mask[..., np.newaxis].astype(np.float32)
@@ -74,16 +54,10 @@ def _mean_pool(last_hidden_state, attention_mask):
 
 
 def _l2_normalize(embeddings):
-    """L2-normalise embeddings along the last axis, in-place-ish."""
     import numpy as np
 
     norms = np.linalg.norm(embeddings, axis=-1, keepdims=True).clip(min=1e-9)
     return embeddings / norms
-
-
-# ---------------------------------------------------------------------------
-# Embedding service
-# ---------------------------------------------------------------------------
 
 
 class EmbeddingService:
@@ -115,7 +89,6 @@ class EmbeddingService:
         self._output_names = []
 
     def _ensure_loaded(self):
-        """Resolve and load the model on first call (thread-safe).  Returns bool."""
         import os
         from pathlib import Path
 
@@ -133,7 +106,6 @@ class EmbeddingService:
             if self._failed:
                 return False
             try:
-                # Resolve model path.
                 model_dir = None
                 onnx_path = None
 
@@ -153,7 +125,6 @@ class EmbeddingService:
                     _sys.stderr.write(
                         f"[memory] Downloading gte-modernbert-base ONNX to {model_dir or os.path.dirname(onnx_path)} ...\n"
                     )
-                    # Ensure intermediate directories exist for the local-dir approach.
                     if model_dir is None:
                         model_dir = str(onnx_path.parent)
                     Path(model_dir).mkdir(parents=True, exist_ok=True)
@@ -163,7 +134,6 @@ class EmbeddingService:
                         local_dir=model_dir,
                     )
 
-                # Tokenizer -- try local first, fall back to network.
                 from_pretrained = AutoTokenizer.from_pretrained
                 tokenizer = None
                 try:
@@ -171,7 +141,6 @@ class EmbeddingService:
                 except Exception:
                     tokenizer = from_pretrained(_MODEL_ID)
 
-                # Providers + session.
                 providers = _choose_providers(str(onnx_path))
                 session = _build_session(onnx_path, providers)
 
@@ -195,12 +164,9 @@ class EmbeddingService:
 
     @property
     def available(self):
-        """Whether embeddings are usable."""
-        # Optimistic: return True even before any load attempt.
         return not self._failed
 
     def embed(self, text) -> list | None:
-        """Return a 768-float list for *text*, or ``None`` on failure."""
         import numpy as np
 
         if not self._ensure_loaded():
@@ -217,7 +183,6 @@ class EmbeddingService:
             max_length=_MODEL_MAX_TOKENS,
         )
 
-        # Prepare model inputs.
         feed_dict = {
             "input_ids": np.asarray(inputs["input_ids"]),
             "attention_mask": np.asarray(inputs["attention_mask"]),
@@ -228,7 +193,6 @@ class EmbeddingService:
 
         outputs = session.run(self._output_names, feed_dict)
 
-        # Find output tensor.
         embedding = None
         for out_name, out_data in zip(self._output_names, outputs):
             if out_name == "sentence_embedding":
@@ -236,7 +200,6 @@ class EmbeddingService:
                 break
 
         if embedding is None:
-            # Use mean pooling when explicit output isn't named sentence_embedding.
             if "last_hidden_state" in self._output_names:
                 last_hidden_state = outputs[self._output_names.index("last_hidden_state")]
             else:
@@ -247,7 +210,6 @@ class EmbeddingService:
         return embedding.flatten().tolist()
 
     def embed_batch(self, texts: list[str]) -> list[list[float]] | None:
-        """Return *n* x 768-float lists for each string in *texts*, or ``None``."""
         import numpy as np
 
         if not self._ensure_loaded():
@@ -296,3 +258,17 @@ class EmbeddingService:
                 results.append(embedding[row].flatten().tolist())
 
         return results
+
+
+_shared: EmbeddingService | None = None
+_shared_lock = threading.Lock()
+
+
+def shared_embedder() -> EmbeddingService:
+    global _shared
+    with _shared_lock:
+        if _shared is None:
+            import os
+
+            _shared = EmbeddingService(model_path=os.environ.get("CODING_AGENT_EMBED_MODEL") or None)
+        return _shared

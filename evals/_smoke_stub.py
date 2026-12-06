@@ -1,19 +1,3 @@
-"""Canned stand-in for main.py, used only by ``evals/run.py --smoke``.
-
-Prints hand-crafted stdout/stderr per scenario name so the runner's
-check-evaluation and table-rendering paths can be exercised end-to-end
-without ever spawning a real agent session or hitting a live LLM endpoint.
-Accepts (and ignores) the same ``--config`` and ``--mode`` flags main.py
-takes, plus a required ``--scenario`` flag naming which canned transcript
-to emit, and consumes stdin like main.py's REPL would (ignoring its
-contents — the canned output does not depend on what turns were "sent").
-
-For the json_multiline scenario it also writes haiku.txt into the current
-directory (the temp project dir), since that scenario's check asserts the
-file exists on disk with a minimum line count — real main.py would have
-created it via the write_file tool.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -63,7 +47,7 @@ _CANNED: dict[str, dict[str, str]] = {
         ),
         "stderr": "",
     },
-    "search_focus_trace": {
+    "web_search_trace": {
         "stdout": (
             "Nothing in newer Python releases meaningfully simplifies "
             "mathlib.py — its functions are already minimal.\n"
@@ -75,10 +59,6 @@ _CANNED: dict[str, dict[str, str]] = {
             "[web_search(success)]\n"
             "Tool call: web_search({\"query\": \"Python 3.13 built-in even check\"})\n"
             "[web_search(success)]\n"
-            "[focus] This is web search #3 this turn without reading any "
-            "result. Searching again is unlikely to add new information — "
-            "pick the most relevant result and web_read it, or answer with "
-            "what you already have.\n"
         ),
     },
 }
@@ -91,8 +71,6 @@ def main() -> int:
     parser.add_argument("--mode", default=None)
     args = parser.parse_args()
 
-    # Consume stdin like the real REPL would, but ignore its contents — the
-    # canned output is fixed per scenario regardless of what turns were sent.
     sys.stdin.read()
 
     canned = _CANNED.get(args.scenario, {"stdout": "", "stderr": ""})

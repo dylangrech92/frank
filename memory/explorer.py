@@ -1,22 +1,3 @@
-"""Lazy gap-fill explorer (D5 / M5): a bounded, memory-less exploration pass
-over a cold task area.
-
-Runs entirely in-process, reusing the parent's already-imported tool
-registry, but touches NO session/memory state itself -- it is handed a
-derived skeleton (``memory.skeleton``) as a starting map, drives its own tiny
-LLM+tool loop hard-capped at ``MAX_ITERATIONS`` rounds (the provider is a
-slow local model, ~20-40s/call, so this bounds wall-clock, not just token
-spend), and returns the model's final structured brief as plain text. It
-never calls ``memory.orientation``/``memory.consolidation`` and never writes
-to the facts store itself, so it cannot recurse and cannot be the "child"
-that needs its own gap-fill.
-
-The caller (``memory.orientation._maybe_explore``) is the one that persists
-the brief as anchored knowledge atoms (``persist_brief`` below) and injects
-it into the current turn -- this module only explores and parses.
-
-"""
-
 from __future__ import annotations
 
 import json
@@ -29,30 +10,19 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from memory.recall import MemoryContext
 
-# Hard ceiling on LLM+tool rounds. The provider is a slow local model
-# (~20-40s/call) -- this is a wall-clock budget as much as a tool-call budget.
 MAX_ITERATIONS = 5
 
-# Below this self-rated confidence, a parsed bullet is dropped instead of
-# persisted (poisoning defence) -- matches memory.consolidation_apply's floor.
 CONFIDENCE_FLOOR = 0.45
 
-# Fallback confidence for a bullet whose self-rating is missing/unparseable --
-# conservative (below the "meh but plausible" band) without being the floor
-# itself, so a model that simply forgets the tag isn't auto-dropped outright.
 _DEFAULT_ITEM_CONFIDENCE = 0.5
 
-# Deliberately minimal and LSP-free: list_files/read_file/find always work
-# regardless of whether a language server happens to be running for this
-# project, so a tight iteration budget is never wasted on lsp-unavailable
-# errors from find_symbol/document_symbols.
-_READ_ONLY_TOOLS = ("list_files", "read_file", "find")
+_READ_ONLY_TOOLS = ("list_files", "read_file", "grep")
 
 _BRIEF_SECTIONS = ("WHERE", "VOCABULARY", "CONCEPTS", "FLOWS", "WHY")
 
 _SYSTEM_PROMPT = f"""You are a codebase explorer building a one-time orientation brief for a coding agent that is about to work on this project. You are memory-less -- this is your only pass, budgeted at {MAX_ITERATIONS} tool-calling rounds, then you MUST stop calling tools and answer with your final brief.
 
-You are given a task area of interest and a derived project-skeleton map (file tree + ranked symbols) as your starting point -- use it instead of re-listing the whole tree. Use list_files/find/read_file to confirm and deepen your understanding of THAT task area specifically, not the whole repo.
+You are given a task area of interest and a derived project-skeleton map (file tree + ranked symbols) as your starting point -- use it instead of re-listing the whole tree. Use list_files/grep/read_file to confirm and deepen your understanding of THAT task area specifically, not the whole repo.
 
 When ready (or when your budget is nearly spent), respond with ONLY the brief, no other prose, in EXACTLY this section format (omit a section only if you truly found nothing for it):
 
@@ -79,13 +49,6 @@ def _log(msg: str) -> None:
 
 
 def _default_client():
-    """Build a standalone ``LLMClient`` from this process's config.
-
-    Mirrors the construction ``main.py`` does at startup -- reads the same
-    ``CODING_AGENT_CONFIG`` env var main.py exports (absolute path, so this
-    works regardless of the explorer's temporary chdir), falling back to a
-    relative ``config.json`` for callers outside the normal CLI entry point.
-    """
     from config import load as config_load
     from llm import LLMClient
 
@@ -131,8 +94,6 @@ def _assistant_entry(text: str, tool_calls: list) -> dict[str, Any]:
 
 
 def _dispatch_call(call, last_read: dict[str, str]) -> str:
-    """Execute one explorer tool call and render its result, tracking the last
-    successfully-read file as a fallback anchor for bullets that omit one."""
     from turn.rendering import render_tool_result
     from tools.registry import dispatch
 
@@ -141,9 +102,6 @@ def _dispatch_call(call, last_read: dict[str, str]) -> str:
             f"[{call.name}(error code=not-allowed)]\n"
             f"only read-only exploration tools are available: {', '.join(_READ_ONLY_TOOLS)}"
         )
-    # No per-tool activation step any more: the run's mode is fixed at startup and
-    # every mode carries all three _READ_ONLY_TOOLS via modes._COMMON_TOOLS, so
-    # they are already dispatch-eligible here.
     try:
         result = dispatch(call.name, call.arguments)
     except Exception as exc:
@@ -160,21 +118,6 @@ def _dispatch_call(call, last_read: dict[str, str]) -> str:
 def explore(
     project_root: str, task_text: str, skeleton: str, max_iterations: int = MAX_ITERATIONS
 ) -> tuple[str | None, str | None]:
-    """Run one bounded, memory-less exploration pass over *project_root*.
-
-    Drives its own LLM+tool loop (list_files/read_file/find only) for at most
-    *max_iterations* rounds; when the budget runs out without a final
-    text-only answer, forces one last no-tools wrap-up call asking the model
-    to write the brief from whatever it already learned.
-
-    Returns ``(brief_text, fallback_anchor_path)``. *brief_text* is the raw
-    structured brief, or ``None`` when nothing usable came back (no LLM
-    reachable, no read-only tools registered, every call errored, or the
-    model never produced non-empty text) -- this function never raises.
-    *fallback_anchor_path* is the last file this pass actually read (relative
-    to *project_root*), used by the caller to anchor bullets missing their
-    own ``(see <path>)`` annotation.
-    """
     try:
         client = _default_client()
     except Exception as exc:
@@ -198,13 +141,6 @@ def explore(
         },
     ]
 
-    # tools/list_files.py, read_file.py and find.py all resolve paths against
-    # Path.cwd() (not an explicit root parameter) -- so for this pass to
-    # actually explore *project_root* regardless of the caller's own cwd, the
-    # process must be chdir'd there for the duration of the loop. In the real
-    # hot path this is already a no-op (main.py's cwd IS the project root for
-    # the whole run); it matters for callers (e.g. a test harness) that point
-    # session.project_root somewhere other than the current directory.
     prev_cwd = os.getcwd()
     target_cwd = os.path.abspath(project_root) if project_root else prev_cwd
     chdir_needed = target_cwd != prev_cwd and os.path.isdir(target_cwd)
@@ -233,8 +169,6 @@ def explore(
                     {"role": "tool", "tool_call_id": call.id, "name": call.name, "content": rendered}
                 )
         else:
-            # Budget exhausted without a final text-only turn -- force a
-            # no-tools wrap-up so the pass still yields a usable brief.
             messages.append(
                 {
                     "role": "user",
@@ -262,10 +196,6 @@ def explore(
     return final_text, last_read.get("path")
 
 
-# ---------------------------------------------------------------------------
-# Brief parsing + persistence
-# ---------------------------------------------------------------------------
-
 _SECTION_RE = re.compile(r"^#{1,3}\s*(" + "|".join(_BRIEF_SECTIONS) + r")\b", re.IGNORECASE)
 _BULLET_RE = re.compile(r"^[-*]\s+(.*)$")
 _ANCHOR_RE = re.compile(r"\(\s*see\s+([^)]+?)\s*\)\s*$", re.IGNORECASE)
@@ -274,21 +204,6 @@ _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
 def parse_brief(brief_text: str) -> list[dict[str, Any]]:
-    """Parse the explorer's structured brief into ``{section, label, text,
-    anchor_path, confidence}`` items.
-
-    Best-effort against a weak local model's formatting: recognizes ``#``/
-    ``##``/``###`` section headers named after ``_BRIEF_SECTIONS`` and
-    ``-``/``*`` bullets under them. A bullet's optional trailing
-    ``[confidence: <0-1>]`` (parens also accepted) becomes *confidence* --
-    falling back to ``_DEFAULT_ITEM_CONFIDENCE`` when absent or unparseable,
-    clamped to ``[0, 1]`` otherwise -- stripped out of *text* before the
-    ``(see <path>)`` anchor (also trailing) is parsed the same way into
-    *anchor_path*. *label* is the text before the first ``:`` (or the first
-    60 characters when there is none), used to derive a stable ``remember()``
-    key. Malformed or out-of-section lines are silently skipped -- never
-    raises.
-    """
     items: list[dict[str, Any]] = []
     section: str | None = None
     for raw_line in (brief_text or "").splitlines():
@@ -336,19 +251,12 @@ def parse_brief(brief_text: str) -> list[dict[str, Any]]:
 
 
 def _slug(section: str, label: str) -> str:
-    """Derive a short, stable ``remember()`` key from a section + label pair."""
     raw = f"explorer-{section.lower()}-{label.lower()}"
     slug = _SLUG_RE.sub("-", raw).strip("-")
     return (slug or "explorer-item")[:60]
 
 
 def _resolve_anchor(project_root: str, raw_path: str | None) -> str | None:
-    """Resolve a model-supplied (possibly relative) path to an absolute anchor.
-
-    Anchors must be absolute -- ``memory.anchor.is_stale`` re-opens the path
-    directly at recall time, regardless of the caller's cwd at that point.
-    Returns ``None`` (repo-wide) for anything not a non-empty string.
-    """
     if not isinstance(raw_path, str) or not raw_path.strip():
         return None
     path = raw_path.strip()
@@ -361,25 +269,6 @@ def persist_brief(
     brief_text: str,
     fallback_anchor: str | None = None,
 ) -> list[int]:
-    """Persist a parsed brief as anchored, durable knowledge atoms.
-
-    Each bullet becomes one ``remember()`` call under kind ``"project"``
-    (durable, no TTL -- see ``memory.atomic.KINDS``), keyed by a slug of its
-    section+label so a later re-exploration or consolidation pass supersedes
-    it via the same ``(kind, key)`` instead of duplicating. A bullet missing
-    its own ``(see <path>)`` annotation falls back to *fallback_anchor* (the
-    last file this pass actually read); with neither, the atom is repo-wide
-    (``anchor_path=None``). Confidence is the model's OWN self-rating for
-    that bullet (``parse_brief``'s ``confidence`` field, conservative default
-    when the model omits it) rather than a flat value for the whole brief --
-    this is LLM-attested, not diff-verified, so a bullet below
-    ``CONFIDENCE_FLOOR`` (matching ``memory.consolidation_apply``'s poisoning
-    defence) is skipped instead of written.
-
-    Returns the list of new fact ids actually written (low-confidence
-    bullets are not counted). Never raises -- a single bullet's write
-    failure is logged and skipped, the rest still proceed.
-    """
     from memory import anchor as _anchor
     from memory.atomic import remember
 

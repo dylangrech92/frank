@@ -1,54 +1,3 @@
-"""Declarative eval scenarios replaying proven live-agent behavior.
-
-Each entry in ``SCENARIOS`` is a plain dict:
-
-    name:        unique scenario id (also used for --only substring matching
-                 and for the output/result filenames).
-    description: one-line human summary, printed in --list output.
-    turns:       list of single-line prompt strings piped to the agent's
-                 stdin, one per line, in order (EOF after the last one).
-    mode:        required alongside 'turns' — one of modes.mode_names(),
-                 passed as the child process's --mode. --mode is mandatory
-                 for every agent-launching run, so a live (non-inline)
-                 scenario without a valid 'mode' fails loudly at import time
-                 (see run.py's _validate_scenarios) rather than silently
-                 defaulting or crashing main.py's argv parsing at run time.
-                 Choose the mode that actually carries the tool(s) the
-                 scenario's turns exercise (e.g. a scenario that creates
-                 files needs 'code'; a pure read needs any mode, since
-                 read_file is common — 'research' is the safe read-only
-                 default; web_search/web_read exist only in 'research').
-    config:      'default' to run unmodified against the repo's config.json,
-                 or a dict deep-merged on top of it (e.g. to shrink
-                 llm.context_limit so compaction/oversize paths trigger).
-    setup:       dict of relative-path -> file content to materialize inside
-                 a fresh temp project dir before the run. The special key
-                 'bigfile_bytes' generates a ~N-byte python-ish text file
-                 named bigfile.py instead of a literal-content entry.
-    checks:      list of assertion dicts evaluated over the captured run.
-                 Every check has a 'kind' plus kind-specific keys:
-                   - 'regex-present': {'stream': 'stdout'|'stderr', 'pattern': str}
-                       Fails unless `pattern` matches somewhere on `stream`.
-                   - 'regex-absent':  {'stream': ..., 'pattern': str}
-                       Fails if `pattern` matches anywhere on `stream`.
-                   - 'ordered':       {'stream': ..., 'patterns': [str, ...]}
-                       Fails unless each pattern in order is found starting
-                       search after the previous match's end.
-                   - 'regex-note':    {'stream': ..., 'pattern': str}
-                       Informational only — never fails; reported in the
-                       results table as NOTE-PRESENT / NOTE-ABSENT.
-                   - 'file-lines-min': {'path': str, 'min': int}
-                       Fails unless the file (relative to the temp project
-                       dir) exists and has at least `min` non-empty-file
-                       lines (counts newlines; a file must have >= min
-                       lines to pass).
-    inline:      (mutually exclusive with turns/config/setup) path to a
-                 python script (relative to the evals/ dir) that is run
-                 directly with the current interpreter instead of spawning
-                 main.py; it must exit 0 to pass and non-zero to fail. Used
-                 for dispatch-level checks that need no live LLM.
-"""
-
 from __future__ import annotations
 
 MATHLIB_PY = '''"""Small math helper module used as eval fixture content."""
@@ -183,11 +132,10 @@ SCENARIOS: list[dict] = [
         ],
     },
     {
-        "name": "search_focus_trace",
+        "name": "web_search_trace",
         "description": (
             "web_search is used to check for newer-Python simplifications "
-            "of mathlib.py; the [focus] nudge is reported informationally "
-            "only (fires only when the model over-searches)."
+            "of mathlib.py."
         ),
         "turns": [
             "This project targets Python 3.12. Search the web and tell me "
@@ -201,7 +149,6 @@ SCENARIOS: list[dict] = [
         "checks": [
             {"stream": "stdout", "kind": "regex-present", "pattern": r"\S"},
             {"stream": "stderr", "kind": "regex-present", "pattern": r"Tool call: web_search"},
-            {"stream": "stderr", "kind": "regex-note", "pattern": r"\[focus\]"},
         ],
     },
     {
@@ -305,24 +252,24 @@ SCENARIOS: list[dict] = [
         "inline": "find_symbol_actions.py",
     },
     {
-        "name": "find_dash_query",
+        "name": "grep_dash_pattern",
         "description": (
-            "Dispatch-level check (no LLM): find passes its query to ripgrep as a "
-            "search term rather than a flag, so a dash-leading query "
-            "('--disable-voice', '-Wall') matches literally and fuzzily and a "
-            "dash-leading directory is accepted as the path; ordinary queries and "
-            "the no-match/0 result are unaffected."
+            "Dispatch-level check (no LLM): grep passes its pattern to ripgrep as "
+            "a search term rather than a flag, so a dash-leading pattern "
+            "('--disable-voice', '-Wall') matches and a dash-leading directory "
+            "is accepted as the path; alternation, glob and file-path scoping "
+            "work; ordinary patterns and the no-match/0 result are unaffected."
         ),
-        "inline": "find_dash_query.py",
+        "inline": "grep_dash_pattern.py",
     },
     {
-        "name": "find_long_line",
+        "name": "grep_long_line",
         "description": (
-            "Dispatch-level check (no LLM): a find match on a 40,000-character "
+            "Dispatch-level check (no LLM): a grep match on a 40,000-character "
             "minified line is reported with its file:line but capped well under "
             "2,000 characters; a match on an ordinary line is reported whole."
         ),
-        "inline": "find_long_line.py",
+        "inline": "grep_long_line.py",
     },
     {
         "name": "diagnostics_delta",
@@ -366,54 +313,18 @@ SCENARIOS: list[dict] = [
         "inline": "runaway_bounds.py",
     },
     {
-        "name": "repro_steer",
-        "description": (
-            "End-to-end check (stub LLM, no network): the first relevant file "
-            "mutation of a turn that has run nothing to observe the problem gets "
-            "a reproduce-before-edit steer (user role, "
-            "STEER_PREFIX) plus a 'repro-steer: fired' telemetry line, fired once "
-            "per turn; a prior FAILING run_command suppresses it (exit-status-"
-            "agnostic, since verification_runs records every run); and a second "
-            "edit in the same turn does not append a second steer."
-        ),
-        "inline": "repro_steer.py",
-    },
-    {
         "name": "steer_scaffolding",
         "description": (
             "End-to-end + dispatch-level check (stub LLM, no network): a "
             "mid-turn harness steer never moves the in-flight-turn boundary in "
-            "the sent view. Through the real turn loop, an unverified edit's "
-            "reproduce-before-edit steer leaves the first round's assistant "
+            "the sent view. Through the real turn loop, an empty answer's "
+            "harness steer leaves the first round's assistant "
             "tool_calls row and its tool result intact (the steer sits AFTER "
             "them); driving assemble_context directly, an in-turn steer keeps "
             "every row while a completed turn still collapses to [user, final "
             "answer]."
         ),
         "inline": "steer_scaffolding.py",
-    },
-    {
-        "name": "record_graph",
-        "description": (
-            "Dispatch-level check (no LLM): the unified `record` graph tool writes "
-            "each kind and echoes the new node id; a pivot supersedes a decision by "
-            "TITLE (edge + superseded_at stamp); an ambiguous title lists candidates "
-            "and refuses the whole write; an unknown title refuses transactionally; "
-            "and supersedes by raw id still works."
-        ),
-        "inline": "record_graph.py",
-    },
-    {
-        "name": "find_dead_code_contract",
-        "description": (
-            "Dispatch-level check (no LLM): find_dead_code flags a genuinely "
-            "unused Python function via vulture (path:line + % confidence, "
-            "count >= 1, adapter='vulture'); a clean file reports count == 0; a "
-            "nonexistent path errors code='not-found'; and a directory with only "
-            "a non-Python file errors code='no-adapter'. Skips if vulture is "
-            "absent from PATH."
-        ),
-        "inline": "find_dead_code_contract.py",
     },
     {
         "name": "run_command_mutations",
@@ -501,23 +412,6 @@ SCENARIOS: list[dict] = [
         "inline": "llm_stream_stall.py",
     },
     {
-        "name": "verify_tool_wiring",
-        "description": (
-            "End-to-end check (stub LLM, no network): every steer the harness "
-            "can fire names only tools present in the active mode — code "
-            "mode's post-mutation reproduce-before-edit nudge never names "
-            "run_tests (absent from code mode by design); "
-            "turn.verification._available_verification_tools() returns exactly "
-            "the verification tools each mode actually carries (research: none, "
-            "code: run_command+verify_scratch, qa: "
-            "run_command+run_tests+verify_scratch, performance_debug: "
-            "run_command, verify: none); and a mode carrying zero verification "
-            "tools never fires the nudge at all rather than naming a tool it "
-            "cannot call."
-        ),
-        "inline": "verify_tool_wiring.py",
-    },
-    {
         "name": "verify_mode_contract",
         "description": (
             "End-to-end check (stub LLM, no network, no browser): verify "
@@ -544,6 +438,17 @@ SCENARIOS: list[dict] = [
             "tools respect their read-only or measurement-only constraints."
         ),
         "inline": "profile_tools_contract.py",
+    },
+    {
+        "name": "web_search_contract",
+        "description": (
+            "Contract check (no LLM, no network): web_search routes paraphrased "
+            "queries to the right provider with the real embedder and registry, "
+            "transforms and renders provider payloads with record boundaries "
+            "neutralized, reads its registry without changing the file, and "
+            "rejects a blank query."
+        ),
+        "inline": "web_search_contract.py",
     },
     {
         "name": "mode_wiring",
@@ -659,5 +564,4 @@ SCENARIOS: list[dict] = [
 
 
 def find(substr: str) -> list[dict]:
-    """Return scenarios whose name contains *substr* (case-sensitive substring match)."""
     return [s for s in SCENARIOS if substr in s["name"]]

@@ -1,25 +1,3 @@
-"""Dispatch-level check of what a fold reads and what the model sees after it.
-
-Drives ``compaction.fold`` on a real ``Session`` (in a throwaway project dir,
-removed afterwards) with a stub client that records each hand-over and summary
-call. No turn loop, no network. Asserts:
-
-a. Earlier turns: the summary reads them as the model saw them (user rows and
-   final answers, no tool results), its watermark stops exactly at the
-   in-flight task, the hand-over is written first and reads only this turn, and
-   the next context is [system, summary, task, hand-over, newest round].
-b. A steer inside the folded range reaches the hand-over labelled ``harness``,
-   and does not displace the task as the in-flight turn's start.
-c. A second fold builds on the first: it reads the earlier hand-over and only
-   the rows after it, and the context shows only the new hand-over.
-d. Nothing to fold: a turn with one round, and a fold with no new round since
-   the last one, both return False without calling the model.
-e. The hand-over and its watermark survive a save and ``Session.resume``.
-
-Exits 0 on success, prints ``FAIL [...]`` lines and exits 1 otherwise. Runs with
-the repo root on ``sys.path`` and touches no repo files.
-"""
-
 from __future__ import annotations
 
 import shutil
@@ -58,7 +36,6 @@ def _session(tmp: Path):
 
 
 def _round(session, path: str, result: str) -> None:
-    """One tool round: the assistant reads *path*, the tool returns *result*."""
     from llm import ToolCall
 
     call = ToolCall(id=_next_call_id("call"), name="read_file", arguments={"path": path})
@@ -73,7 +50,6 @@ def _sent(session) -> list[dict]:
 
 
 def _client(recorder: _Recorder) -> _StubClient:
-    # Turn calls must never happen here: an empty script makes one fail loudly.
     return _StubClient([], max_calls=0, summarizer=recorder)
 
 
@@ -216,7 +192,7 @@ def check_survives_resume(tmp: Path) -> list[str]:
     _round(s, "a.py", "R1")
     _round(s, "b.py", "R2")
     compaction.fold(s, _client(_Recorder()))
-    _round(s, "c.py", "R3")  # the fold itself is saved with the next append
+    _round(s, "c.py", "R3")
     before = _sent(s)
     session_id = s.session_id
     s.close()
@@ -233,6 +209,128 @@ def check_survives_resume(tmp: Path) -> list[str]:
     return failures
 
 
+TOOLS = [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
+
+
+class _InPlaceClient:
+    """Records every request with its tools; answers each with the next reply."""
+
+    def __init__(self, replies) -> None:
+        self.requests: list[tuple[list[dict], object]] = []
+        self._replies = list(replies)
+
+    def chat(self, messages, tools=None, on_delta=None):
+        self.requests.append((list(messages), tools))
+        return self._replies.pop(0)
+
+
+def check_in_place_hand_over(tmp: Path) -> list[str]:
+    import compaction
+    from compaction import HANDOVER_PROMPT
+    from llm import ChatResponse
+    from session_context import _HANDOVER_FRAME
+
+    s = _session(tmp)
+    s.append_user("TASK")
+    _round(s, "a.py", "R1")
+    previous = _sent(s)
+    _round(s, "b.py", "R2")
+    client = _InPlaceClient([ChatResponse(text="IN-PLACE-1"), ChatResponse(text="IN-PLACE-2")])
+    failures = []
+    if not compaction.fold(s, client, TOOLS):
+        return ["fold reported nothing to fold"]
+    if len(client.requests) != 1:
+        return [f"{len(client.requests)} requests, expected only the in-place hand-over"]
+    sent, tools = client.requests[0]
+    if tools is not TOOLS:
+        failures.append("the in-place hand-over was not sent the turn's tools")
+    if len(sent) != len(previous) + 1 or any(a is not b and a != b for a, b in zip(sent, previous)):
+        failures.append("the in-place hand-over does not start with exactly the previous request")
+    if sent[-1] != {"role": "user", "content": HANDOVER_PROMPT}:
+        failures.append(f"the in-place hand-over ends with {sent[-1]!r}, not the hand-over prompt")
+    if s._handover != "IN-PLACE-1":
+        failures.append(f"the installed hand-over is {s._handover!r}")
+    if [m.get("content") for m in _sent(s)[1:3]] != ["TASK", _HANDOVER_FRAME + "IN-PLACE-1"]:
+        failures.append("the context does not show the task, then the in-place hand-over")
+
+    previous = _sent(s)
+    _round(s, "c.py", "R3")
+    compaction.fold(s, client, TOOLS)
+    sent, _ = client.requests[-1]
+    if len(client.requests) != 2 or sent[:-1] != previous or s._handover != "IN-PLACE-2":
+        failures.append("the second fold was not asked for in place after the first hand-over")
+    s.close()
+    return failures
+
+
+def check_in_place_falls_back(tmp: Path) -> list[str]:
+    import compaction
+    from compaction import HANDOVER_PROMPT
+    from llm import ChatResponse, ToolCall
+
+    s = _session(tmp)
+    s.append_user("TASK")
+    _round(s, "a.py", "R1")
+    _round(s, "b.py", "R2")
+    stray = ToolCall(id="stray", name="read_file", arguments={"path": "x"})
+    client = _InPlaceClient([ChatResponse(text="", tool_calls=[stray]), ChatResponse(text="SEPARATE-1")])
+    compaction.fold(s, client, TOOLS)
+    failures = []
+    if len(client.requests) != 2:
+        return [f"{len(client.requests)} requests, expected the in-place try then a separate one"]
+    separate, _ = client.requests[1]
+    if separate[0].get("content") != HANDOVER_PROMPT or "R1" not in separate[1].get("content", ""):
+        failures.append("the fallback is not a separate request reading the turn")
+    if s._handover != "SEPARATE-1":
+        failures.append(f"the installed hand-over is {s._handover!r}, expected the fallback's")
+    s.close()
+    return failures
+
+
+def check_system_fixed_for_turn(tmp: Path) -> list[str]:
+    from session_context import assemble_context
+
+    block = {"text": "RULES-A"}
+    providers = [lambda _s: block["text"]]
+    s = _session(tmp)
+    s.append_user("TASK-ONE")
+    first = assemble_context(s, providers)[0]["content"]
+    _round(s, "a.py", "R1")
+    block["text"] = "RULES-B"
+    failures = []
+    if assemble_context(s, providers)[0]["content"] != first:
+        failures.append("the system message changed mid-turn")
+    s.append_assistant("ANSWER-ONE")
+    s.append_user("TASK-TWO")
+    if "RULES-B" not in assemble_context(s, providers)[0]["content"]:
+        failures.append("the next turn did not pick up the changed block")
+    s.close()
+    return failures
+
+
+def check_orientation_before_task(tmp: Path) -> list[str]:
+    from session_context import _ORIENTATION_FRAME
+
+    s = _session(tmp)
+    s.append_user("TASK-ONE")
+    s.append_assistant("ANSWER-ONE")
+    s.append_user("TASK-TWO")
+    s._orientation_block = "BRIEF"
+    sent = _sent(s)
+    expected = [
+        ("system", SYSTEM),
+        ("user", "TASK-ONE"),
+        ("assistant", "ANSWER-ONE"),
+        ("user", _ORIENTATION_FRAME + "BRIEF"),
+        ("user", "TASK-TWO"),
+    ]
+    failures = []
+    if [(m.get("role"), m.get("content")) for m in sent] != expected:
+        failures.append(f"context is {[(m.get('role'), str(m.get('content'))[:30]) for m in sent]}")
+    s.close()
+    return failures
+
+
 def main() -> int:
     all_failures: list[str] = []
     for label, fn in (
@@ -241,11 +339,15 @@ def main() -> int:
         ("second-fold-chains", check_second_fold_chains),
         ("nothing-to-fold", check_nothing_to_fold),
         ("survives-resume", check_survives_resume),
+        ("in-place-hand-over", check_in_place_hand_over),
+        ("in-place-falls-back", check_in_place_falls_back),
+        ("system-fixed-for-turn", check_system_fixed_for_turn),
+        ("orientation-before-task", check_orientation_before_task),
     ):
         tmp = Path(tempfile.mkdtemp(prefix="compaction-layout-"))
         try:
             failures = fn(tmp)
-        except Exception as exc:  # a raised exception is itself a failure
+        except Exception as exc:
             failures = [f"raised {type(exc).__name__}: {exc}"]
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -257,7 +359,9 @@ def main() -> int:
     print(
         "PASS: a fold reads earlier turns as the model saw them and stops at the task, "
         "hands over this turn up to its newest round (steers included), chains a "
-        "second hand-over onto the first, declines when nothing is left, and survives resume"
+        "second hand-over onto the first, declines when nothing is left, survives resume, "
+        "asks for the hand-over in place on the cached prefix (falling back when it gets no "
+        "text), keeps the system message for the turn, and puts orientation before the task"
     )
     return 0
 

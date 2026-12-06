@@ -1,23 +1,3 @@
-"""End-of-task consolidation: durable knowledge atoms from what this task did.
-
-Replaces ``memory.episodic``'s episode-gist mining as the source consolidation
-reconciles from. Where the old pipeline mined a compressed *conversation*
-gist, this module mines the accepted turn's **code diff + transcript tail**
-directly -- concepts, vocabulary, cross-cutting flows, invariants, gotchas,
-and the "why" behind a change, never pure structural facts (that is the
-zero-LLM derived skeleton's job, ``memory.skeleton``). Reconciliation reuses
-the same ADD/UPDATE/DELETE/NOOP shape as ``memory.atomic.extract_facts``
-against the top-k most similar existing atoms, but every write is
-code-anchored (``source='consolidation'``) and genuine design reasoning /
-decisions/specs route to the graph layer instead of the facts table.
-
-Runs off the hot path: the turn-end hook in agent.py
-(``consolidation_maybe_extract``) only *enqueues* a snapshot of this turn onto
-the background writer below and returns immediately; ``main.session_end_jobs``
-drains that same queue at teardown so the last turn's pass is guaranteed to
-finish before the process exits, in both one-shot and REPL modes, without
-ever firing twice for the same turn.
-"""
 from __future__ import annotations
 
 import os
@@ -42,15 +22,11 @@ from memory.consolidation_apply import (
 if TYPE_CHECKING:
     from memory.recall import MemoryContext
 
-# ---------------------------------------------------------------------------
-# Tunables
-# ---------------------------------------------------------------------------
-
-TRANSCRIPT_TAIL_MESSAGES = 12  # how many recent transcript messages to mine
-TOP_K_SIMILAR = 8              # existing atoms shown to the model for reconciliation
-GRAPH_CANDIDATES = 5           # existing decisions/specs shown for dedupe + pivot targets
-MAX_DIFF_CHARS = 4000          # per-file diff cap fed to the extractor
-MAX_MINED_CHARS = 8000         # total diff+transcript cap embedded in the prompt
+TRANSCRIPT_TAIL_MESSAGES = 12
+TOP_K_SIMILAR = 8
+GRAPH_CANDIDATES = 5
+MAX_DIFF_CHARS = 4000
+MAX_MINED_CHARS = 8000
 
 _CONSOLIDATION_SYSTEM_PROMPT = """You maintain TWO durable records for a software project, from one completed task's code diff and/or transcript tail:
 
@@ -87,7 +63,6 @@ _NAMED_PATH_RE = re.compile(r"[\w./-]+\.[A-Za-z]{1,10}(?::\d+)?")
 
 
 def _file_diff(path: str) -> str | None:
-    """Best-effort ``git diff HEAD`` for *path*; None on any failure/empty diff."""
     try:
         result = subprocess.run(
             ["git", "diff", "HEAD", "--", path],
@@ -107,7 +82,6 @@ def _file_diff(path: str) -> str | None:
 
 
 def _transcript_tail(messages: list, limit: int) -> str:
-    """Render the last *limit* transcript messages with string content as labelled lines."""
     tail = messages[-limit:] if messages else []
     lines = []
     for message in tail:
@@ -119,20 +93,12 @@ def _transcript_tail(messages: list, limit: int) -> str:
 
 
 def _named_paths(text: str) -> set[str]:
-    """Best-effort extraction of file-path-shaped tokens mentioned in *text*."""
     if not text:
         return set()
     return {m.group(0) for m in _NAMED_PATH_RE.finditer(text)}
 
 
 def _decision_line(hit: dict) -> str:
-    """Render one existing decision/spec/pivot as a line whose title is quotable.
-
-    ``graph.recall_graph`` returns the node title under ``value`` and the full
-    ``[kind] title: body`` render under ``text``; the model must be able to copy
-    the title VERBATIM into a PIVOT ``supersedes`` entry, so the title is quoted
-    explicitly and the body appended for context.
-    """
     node_id = hit.get("id")
     kind = hit.get("kind")
     title = (hit.get("value") or "").strip()
@@ -143,7 +109,6 @@ def _decision_line(hit: dict) -> str:
 
 
 def _new_stats() -> dict:
-    """Return a fresh observability/stats dict for one consolidation pass."""
     return {
         "ran": False,
         "reason": "not-run",
@@ -159,14 +124,6 @@ def _new_stats() -> dict:
 
 
 def apply_ops(ctx, ops, *, project_root, existing_atoms=None, stats=None) -> dict:
-    """Apply a parsed list of consolidation ops against the memory stores.
-
-    The seam the deterministic eval drives directly: no LLM call and no diff
-    mining -- just dispatch of the ADD/UPDATE/DELETE/NOOP atom ops and the
-    DECISION/PIVOT graph ops to their per-op handlers. *existing_atoms* feeds the
-    key-reuse fallback for ADD/UPDATE (the top-k atoms the model was shown);
-    *stats* is created fresh when not supplied. Returns the stats dict.
-    """
     if stats is None:
         stats = _new_stats()
     existing_atoms = existing_atoms or []
@@ -190,28 +147,6 @@ def apply_ops(ctx, ops, *, project_root, existing_atoms=None, stats=None) -> dic
 
 
 def consolidate(ctx: "MemoryContext", client, session) -> dict:
-    """Reconcile one completed turn's diff + transcript tail into durable atoms.
-
-    Gathers (a) diffs for each path in ``session.turn_report['files_changed']``
-    (if any) and (b) a copy of the recent transcript tail from
-    ``session._messages`` -- mining the transcript tail even when no files
-    changed, so a read-only turn's own findings (and any user corrections to
-    them) still become durable knowledge. One LLM call reconciles the mined
-    text against the top-k most similar existing atoms and decisions (the
-    same ADD/UPDATE/DELETE/NOOP shape as ``memory.atomic.extract_facts``) and
-    applies the result via ``memory.atomic.remember``/``forget`` -- WITH code
-    anchors (``source='consolidation'``; a repo-wide insight gets
-    ``anchor_path=None``). Genuine design "why" and reversals route to
-    ``memory.graph.create_node``/``record_pivot`` instead of the facts table.
-    A confidence floor on ADD/UPDATE guards against writing low-value chatter
-    (poisoning defence). *session* only needs ``turn_report``, ``_messages``,
-    and ``project_root`` -- a real ``Session`` or a ``_SessionSnapshot`` both
-    work. Never raises.
-
-    Returns an observability dict: ``{"ran", "reason", "processed", "added",
-    "updated", "deleted", "noop", "decisions", "pivots",
-    "skipped_low_confidence"}``.
-    """
     stats = _new_stats()
     try:
         project_root = str(getattr(session, "project_root", "") or os.getcwd())
@@ -295,19 +230,7 @@ def consolidate(ctx: "MemoryContext", client, session) -> dict:
         return stats
 
 
-# ---------------------------------------------------------------------------
-# Off-thread writer: mirrors memory.episodic's single-writer queue pattern so
-# a REPL turn never blocks on consolidation's LLM call.
-# ---------------------------------------------------------------------------
-
-
 class _SessionSnapshot:
-    """Minimal duck-typed stand-in for a ``Session``, safe to hand to a
-    background thread: a frozen copy of just the fields ``consolidate`` reads,
-    taken at enqueue time so a background pass never races the live session's
-    next turn mutating ``_messages``/``turn_report``.
-    """
-
     __slots__ = ("turn_report", "_messages", "project_root")
 
     def __init__(self, turn_report: dict, messages: list, project_root: str) -> None:
@@ -316,7 +239,7 @@ class _SessionSnapshot:
         self.project_root = project_root
 
 
-_store_cache: dict[str, tuple] = {}  # project_root -> (store, embedder), worker-thread-only
+_store_cache: dict[str, tuple] = {}
 
 _queue: "queue.Queue" = queue.Queue()
 _worker: threading.Thread | None = None
@@ -326,20 +249,15 @@ _last_run_lock = threading.Lock()
 
 
 def _worker_context(project_root: str) -> "MemoryContext":
-    """Open (and cache, per project root) a store/embedder pair for the worker
-    thread -- NEVER the main thread's ``memory.recall.get_memory`` cache, whose
-    sqlite connection is bound to whichever thread first created it.
-    """
     cached = _store_cache.get(project_root)
     if cached is not None:
         store, embedder = cached
     else:
-        from memory.embedding import EmbeddingService
+        from memory.embedding import shared_embedder
         from memory.store import open_store
 
         store = open_store(project_root)
-        model_path = os.environ.get("CODING_AGENT_EMBED_MODEL") or None
-        embedder = EmbeddingService(model_path=model_path)
+        embedder = shared_embedder()
         _store_cache[project_root] = (store, embedder)
 
     from memory.recall import MemoryContext
@@ -348,7 +266,6 @@ def _worker_context(project_root: str) -> "MemoryContext":
 
 
 def _ensure_worker() -> None:
-    """Start the consolidation writer worker if not already running."""
     global _worker
     with _worker_lock:
         if _worker is None or not _worker.is_alive():
@@ -357,7 +274,6 @@ def _ensure_worker() -> None:
 
 
 def _drain() -> None:
-    """Drain items from the queue and run ``consolidate`` on each, on this thread."""
     global _last_run
     while True:
         item = _queue.get()
@@ -375,20 +291,12 @@ def _drain() -> None:
 
 
 def enqueue(project_root: str, turn_report: dict, messages_tail: list, client) -> None:
-    """Enqueue one completed turn's snapshot for off-thread consolidation."""
     _ensure_worker()
     snapshot = _SessionSnapshot(turn_report, messages_tail, project_root)
     _queue.put((project_root, snapshot, client))
 
 
 def drain_and_join(timeout: float | None = None) -> None:
-    """Block until the queue is empty and every enqueued pass has completed.
-
-    Called once at session-end (both one-shot and REPL) so the final turn's
-    consolidation is guaranteed to finish before the process exits -- this is
-    the ONLY place a one-shot task's single enqueued pass is waited on, so it
-    is never separately re-invoked (and so never double-fires).
-    """
     try:
         _queue.join()
     except Exception:
@@ -396,7 +304,6 @@ def drain_and_join(timeout: float | None = None) -> None:
 
 
 def pop_last_run() -> dict | None:
-    """Return (and clear) the most recent observability dict from the worker."""
     global _last_run
     with _last_run_lock:
         result = _last_run

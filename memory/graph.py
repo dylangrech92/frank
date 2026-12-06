@@ -1,12 +1,3 @@
-"""graph.py - Data-graph memory: typed nodes (rule/decision/pivot/spec) + edges.
-
-Write path over the P12-created graph_nodes / graph_edges tables. Every write
-maintains graph_nodes_fts (external-content FTS5) and graph_nodes_vec (vec0
-float[768]). Pivot supersession is transactional (all-or-nothing): if any target
-node is missing or any write fails, the whole operation is rolled back so no
-pivot node and no supersedes edge are left behind.
-"""
-
 from __future__ import annotations
 
 import json
@@ -17,12 +8,10 @@ EDGE_TYPES = ("supersedes", "implements", "constrains", "refines", "relates_to")
 
 
 def _now_iso() -> str:
-    """Return an ISO-8601 UTC timestamp string."""
     return datetime.now(timezone.utc).isoformat()
 
 
 def _embed(ctx, text: str):
-    """Best-effort 768-d embedding of *text*; None when the embedder is unavailable."""
     emb = getattr(ctx, "embedder", None)
     if emb is None or not getattr(emb, "available", False):
         return None
@@ -33,7 +22,6 @@ def _embed(ctx, text: str):
 
 
 def _insert_fts(store, rowid: int, title: str, body: str) -> None:
-    """Insert the node's title/body into the external-content FTS index."""
     store.conn.execute(
         "INSERT INTO graph_nodes_fts(rowid, title, body) VALUES(?, ?, ?)",
         (rowid, title, body),
@@ -41,7 +29,6 @@ def _insert_fts(store, rowid: int, title: str, body: str) -> None:
 
 
 def _insert_vec(store, rowid: int, emb) -> None:
-    """Insert the node's embedding into the vec0 index when available."""
     if not (store.vec_enabled and emb is not None):
         return
     try:
@@ -55,7 +42,6 @@ def _insert_vec(store, rowid: int, emb) -> None:
 
 
 def _node_exists(store, node_id: int) -> bool:
-    """Return True when a graph node with *node_id* exists (regardless of active)."""
     return (
         store.conn.execute(
             "SELECT 1 FROM graph_nodes WHERE id=?", (node_id,)
@@ -65,11 +51,6 @@ def _node_exists(store, node_id: int) -> bool:
 
 
 def create_node(ctx, node_type: str, title: str, body: str, extra: dict | None = None) -> int:
-    """Insert a rule/decision/spec node plus its FTS + vec entries.
-
-    Pivots must go through :func:`record_pivot` (which also wires supersedes edges).
-    Returns the new node id.
-    """
     if node_type not in NODE_TYPES:
         raise ValueError(f"node_type must be one of {NODE_TYPES}, got {node_type!r}")
     if node_type == "pivot":
@@ -96,10 +77,6 @@ def create_node(ctx, node_type: str, title: str, body: str, extra: dict | None =
 
 
 def link_nodes(ctx, from_id: int, to_id: int, edge_type: str) -> int:
-    """Insert a typed edge between two existing nodes; returns the edge id.
-
-    Idempotent on (from_id, to_id, edge_type): a duplicate returns the existing id.
-    """
     if edge_type not in EDGE_TYPES:
         raise ValueError(f"edge_type must be one of {EDGE_TYPES}, got {edge_type!r}")
 
@@ -125,12 +102,6 @@ def link_nodes(ctx, from_id: int, to_id: int, edge_type: str) -> int:
 
 
 def _apply_supersede(store, from_id: int, target_id: int, now: str) -> None:
-    """Create one ``supersedes`` edge and stamp the target superseded (no commit).
-
-    Shared by :func:`record_pivot` (pivot node supersedes prior nodes) and
-    :func:`supersede` (any node supersedes prior nodes). The caller owns the
-    surrounding transaction (commit / rollback).
-    """
     if not _node_exists(store, target_id):
         raise ValueError(f"supersedes target {target_id} does not exist")
     store.conn.execute(
@@ -145,14 +116,6 @@ def _apply_supersede(store, from_id: int, target_id: int, now: str) -> None:
 
 
 def record_pivot(ctx, title: str, why: str, supersedes: list[int]) -> int:
-    """Transactionally record a pivot node that supersedes one or more nodes.
-
-    Within a single transaction: insert the pivot node (+ FTS + vec), create a
-    ``supersedes`` edge from the pivot to each target, and stamp ``superseded_at``
-    plus ``active=0`` on each target. If any target id does not exist (or any write
-    fails), the entire operation is rolled back -- no pivot node and no edges are
-    left behind. Returns the new pivot node id.
-    """
     if not (title and title.strip()):
         raise ValueError("title is required")
     targets = list(supersedes or [])
@@ -182,13 +145,6 @@ def record_pivot(ctx, title: str, why: str, supersedes: list[int]) -> int:
 
 
 def supersede(ctx, from_id: int, targets: list[int]) -> None:
-    """Transactionally stamp *targets* as superseded by *from_id*.
-
-    Creates a ``supersedes`` edge ``from_id -> target`` and marks each target
-    ``superseded_at`` + ``active=0`` for every target, all-or-nothing. Used when a
-    non-pivot node (a new decision/spec/rule) replaces earlier ones. If any target
-    is missing (or any write fails) the whole operation is rolled back.
-    """
     if not targets:
         return
     store = ctx.store
@@ -203,12 +159,6 @@ def supersede(ctx, from_id: int, targets: list[int]) -> None:
 
 
 def _fts_title_query(title: str) -> str:
-    """Build an FTS5 MATCH expression requiring EVERY token, scoped to the title column.
-
-    All-tokens (implicit AND) keeps resolution precise: a multi-token reference that
-    merely shares one word with some node must refuse loudly rather than silently
-    resolve to it — a wrong supersedes target stamps the wrong node inactive.
-    """
     tokens = [t for t in title.replace('"', " ").split() if t]
     if not tokens:
         return 'title:""'
@@ -216,21 +166,8 @@ def _fts_title_query(title: str) -> str:
 
 
 def resolve_node_ref(ctx, ref) -> tuple[dict | None, list[dict]]:
-    """Resolve a node reference (raw id or a title string) to a single ACTIVE node.
-
-    A reference is either a raw integer id (or its digit-string form) or a node
-    title. Resolution is loud and all-or-nothing for the caller: exactly one active
-    match returns ``(row, [])`` where ``row`` is ``{"id", "type", "title"}``; zero or
-    many matches return ``(None, candidates)`` where ``candidates`` is the closest
-    active nodes (each ``{"id", "type", "title"}``) so the caller can refuse the
-    whole write and surface them for a disambiguated retry.
-
-    Title resolution prefers an exact (case-insensitive) title match; failing that it
-    falls back to the graph_nodes FTS index scoped to the title column.
-    """
     store = ctx.store
 
-    # --- raw id path -----------------------------------------------------
     node_id: int | None = None
     if isinstance(ref, int) and not isinstance(ref, bool):
         node_id = ref
@@ -244,7 +181,6 @@ def resolve_node_ref(ctx, ref) -> tuple[dict | None, list[dict]]:
             return {"id": row["id"], "type": row["type"], "title": row["title"]}, []
         return None, []
 
-    # --- title path ------------------------------------------------------
     title = ref.strip() if isinstance(ref, str) else ""
     if not title:
         return None, []
@@ -274,19 +210,12 @@ def resolve_node_ref(ctx, ref) -> tuple[dict | None, list[dict]]:
     return None, [{"id": r["id"], "type": r["type"], "title": r["title"]} for r in rows]
 
 
-# ---------------------------------------------------------------------------
-# Read path: similarity recall of decision/pivot/spec nodes + 1-hop expansion
-# ---------------------------------------------------------------------------
-
-_RECALL_TYPES = ("decision", "pivot", "spec")  # rules are always-injected, never similarity-recalled
+_RECALL_TYPES = ("decision", "pivot", "spec")
 _EXPANSION_SCORE_FACTOR = 0.5
 _REL_FLOOR = 0.15
 
-_graph_registered = False
-
 
 def _fts_or_query(query: str) -> str:
-    """Build an FTS5 MATCH expression that ORs each quoted token (broad recall)."""
     tokens = [t for t in query.replace('"', " ").split() if t]
     if not tokens:
         return '""'
@@ -294,7 +223,6 @@ def _fts_or_query(query: str) -> str:
 
 
 def _node_result(row, score: float, via: str) -> dict:
-    """Shape a graph_nodes row into the standard recall result dict."""
     ntype = row["type"]
     title = row["title"]
     body = row["body"] or ""
@@ -317,21 +245,11 @@ def _node_result(row, score: float, via: str) -> dict:
 
 
 def recall_graph(ctx, query: str, limit: int) -> list[dict]:
-    """Recall active decision/pivot/spec nodes matching *query*, then 1-hop expand.
-
-    Hybrid FTS(bm25) + vector(distance) scoring over active recall-type nodes; a
-    relative floor prunes weak hits. Each surviving hit is then expanded one hop
-    along graph_edges (either direction): the connected nodes -- INCLUDING
-    superseded ones -- are returned as history context at a reduced score. Rules
-    are never similarity-recalled (they are always injected via the context
-    provider). Returns primary hits followed by their 1-hop neighbours.
-    """
     conn = ctx.store.conn
 
     s_fts_map: dict[int, float] = {}
     s_vec_map: dict[int, float] = {}
 
-    # --- FTS leg ---------------------------------------------------------
     try:
         fts_results = conn.execute(
             "SELECT rowid, bm25(graph_nodes_fts) AS b FROM graph_nodes_fts "
@@ -349,7 +267,6 @@ def recall_graph(ctx, query: str, limit: int) -> list[dict]:
     except Exception:
         pass
 
-    # --- Vector leg ------------------------------------------------------
     if ctx.store.vec_enabled and ctx.embedder.available:
         qv = ctx.embedder.embed(query)
         if qv is not None:
@@ -409,7 +326,6 @@ def recall_graph(ctx, query: str, limit: int) -> list[dict]:
 
     results: list[dict] = [_node_result(node_map[nid], score, "direct") for nid, score in primary]
 
-    # --- 1-hop expansion (includes superseded nodes as history) ----------
     expansion: dict[int, float] = {}
     for nid, score in primary:
         neighbours = conn.execute(
@@ -442,59 +358,7 @@ def recall_graph(ctx, query: str, limit: int) -> list[dict]:
     return results
 
 
-def forget_graph(ctx, key, kind: str | None = None) -> int:
-    """Deactivate (forget) a graph node by id. Returns the count invalidated.
-
-    *key* is the node id (int or its string form). When *kind* is supplied and the
-    node's type does not match it, nothing is invalidated (returns 0) so a forget
-    aimed at another layer's key is a no-op here.
-    """
-    try:
-        node_id = int(key)
-    except (TypeError, ValueError):
-        return 0
-
-    conn = ctx.store.conn
-    row = conn.execute(
-        "SELECT id, type, active FROM graph_nodes WHERE id=?", (node_id,)
-    ).fetchone()
-    if row is None or row["active"] == 0:
-        return 0
-    if kind is not None and row["type"] != kind:
-        return 0
-
-    conn.execute("UPDATE graph_nodes SET active=0 WHERE id=?", (node_id,))
-    conn.commit()
-    return 1
-
-
-def register_graph_layer() -> None:
-    """Register the graph recall/forget layer once (idempotent)."""
-    global _graph_registered
-    if _graph_registered:
-        return
-    try:
-        from memory.recall import register_layer  # type: ignore[attr-defined]
-
-        register_layer("graph", recall_graph, forget_graph)
-    except Exception:
-        return
-    _graph_registered = True
-
-
-# ---------------------------------------------------------------------------
-# Active-rules context provider (seam #3): rules are injected into every
-# assembled context, never similarity-recalled.
-# ---------------------------------------------------------------------------
-
-
 def render_active_rules(ctx) -> str:
-    """Render all active ``rule`` nodes as an always-on context block.
-
-    Returns an empty string when there are no active rules. Exposed as a
-    standalone function so later phases (e.g. the flashback renderer) can compose
-    it directly without going through the provider.
-    """
     rows = ctx.store.conn.execute(
         "SELECT title, body FROM graph_nodes WHERE type='rule' AND active=1 "
         "ORDER BY created_at"
@@ -513,7 +377,6 @@ def render_active_rules(ctx) -> str:
 
 
 def _rules_context_provider(session) -> str:
-    """CONTEXT_PROVIDERS entry: inject active project rules into every context."""
     try:
         from memory.recall import get_memory
 
@@ -528,7 +391,6 @@ _provider_registered = False
 
 
 def register_graph_provider() -> None:
-    """Append the active-rules provider to session.CONTEXT_PROVIDERS (idempotent)."""
     global _provider_registered
     if _provider_registered:
         return
