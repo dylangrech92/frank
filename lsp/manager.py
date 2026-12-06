@@ -18,6 +18,7 @@ EXTENSION_LANGUAGES: dict[str, str] = {
     ".jsx": "javascript",
     ".ts": "typescript",
     ".tsx": "typescript",
+    ".rs": "rust",
     ".php": "php",
     ".html": "html",
     ".htm": "html",
@@ -90,7 +91,13 @@ class LSPManager:
             return shared_client
 
         try:
-            client = LSPClient(command, self._root_path, name=language)
+            client = LSPClient(
+                command,
+                self._root_path,
+                name=language,
+                initialization_options=config_entry.get("initialization_options"),
+                wait_until_quiescent=bool(config_entry.get("wait_until_quiescent", False)),
+            )
             client.initialize()
         except FileNotFoundError as exc:
             reason = f"server not installed: {command[0]} not found"
@@ -129,7 +136,7 @@ class LSPManager:
         for dirpath, dirnames, _filenames in os.walk(self._root_path):
             dirnames[:] = [
                 d for d in dirnames
-                if d not in (".git", "node_modules", "__pycache__", ".venv", "venv")
+                if d not in (".git", "node_modules", "__pycache__", ".venv", "venv", "target")
             ]
 
             real_dirpath = os.path.realpath(dirpath)
@@ -253,6 +260,20 @@ class LSPManager:
                 },
             )
 
+    def _did_save(self, path: str) -> None:
+        uri = path_to_uri(path)
+        language: str = self.language_for_path(path)  # type: ignore[assignment]
+
+        with self._spawn_lock:
+            if uri not in self._open_docs:
+                return
+
+            client = self.get_client(language, spawn=False)
+            client.notify(
+                "textDocument/didSave",
+                {"textDocument": {"uri": uri}},
+            )
+
     def _did_close(self, path: str) -> None:
         uri = path_to_uri(path)
         language = self.language_for_path(path)  # type: ignore[assignment]
@@ -281,11 +302,13 @@ class LSPManager:
                 client = self._client_for_file(path)
                 if client is not None:
                     self._did_open(path)
+                    self._did_save(path)
 
             elif kind == "changed":
                 client = self._client_for_file(path)
                 if client is not None:
                     self._did_change(path)
+                    self._did_save(path)
 
             elif kind == "deleted":
                 self._did_close(path)

@@ -1,5 +1,3 @@
-"""Document-symbols tool: return the outline of a file."""
-
 from __future__ import annotations
 
 import os
@@ -8,53 +6,36 @@ from typing import Any
 
 from lsp.manager import LSPUnavailableError, path_to_uri
 from lsp.locations import flatten_symbols, render_symbol_line
-from tools._sandbox import resolve_in_root
 from tools.base import Tool
 from tools.result import ToolResult
 
 
 class DocumentSymbols(Tool):
-    """Return the outline (classes, functions, methods) of a file.
-
-    The *path* parameter must be relative to the project root and point to an
-    existing file inside the sandbox.  Emits ``textDocument/documentSymbol`` to
-    the language server for that file.
-    """
-
     name = 'document_symbols'
-    parallel_safe = True  # read-only LSP query; doc-sync is lock-guarded (F3)
+    parallel_safe = True
     description = (
         'Returns the outline (classes, functions, methods) of a file. '
-        'Requires path relative to the project root.'
+        'Requires path relative to the project root, or an absolute path '
+        'anywhere.'
     )
     parameters: dict[str, Any] = {
         'type': 'object',
         'properties': {
             'path': {
                 'type': 'string',
-                'description': 'Path relative to the project root.',
+                'description': (
+                    'Path relative to the project root, or an absolute path '
+                    'anywhere.'
+                ),
             },
         },
         'required': ['path'],
     }
 
     def run(self, **kwargs: Any) -> ToolResult:
-        """Execute the document-symbols tool for the given file.
-
-        Args:
-            **kwargs: Parsed from LLM function-call payload.  Requires ``path`` (str).
-
-        Returns:
-            A ``ToolResult`` with symbol lines as its body on success, or an
-            error when validation fails or the language server is unavailable.
-        """
         raw_path = kwargs.get('path') if isinstance(kwargs.get('path'), str) else ''
 
-        # --- validate path ---------------------------------------------------
-        try:
-            resolved = resolve_in_root(Path.cwd(), raw_path)
-        except ValueError as exc:
-            return ToolResult.err(str(exc), code='path-escapes-root')
+        resolved = (Path.cwd() / Path(raw_path).expanduser()).resolve()
 
         if not resolved.exists() or not resolved.is_file():
             return ToolResult.err(
@@ -62,7 +43,6 @@ class DocumentSymbols(Tool):
                 code='not-a-file',
             )
 
-        # --- language server availability ------------------------------------
         import main as main_module  # pylint: disable=import-outside-toplevel
 
         if main_module.MANAGER is None:
@@ -89,7 +69,6 @@ class DocumentSymbols(Tool):
                 code='lsp-unavailable',
             )
 
-        # --- ensure document is open/synced (thread-safe check-and-open) -----
         uri = path_to_uri(str(resolved))
         MANAGER.ensure_document_open(str(resolved))
 

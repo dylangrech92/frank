@@ -69,13 +69,14 @@ def load(path: str | Path = 'config.json') -> Config:
             passthru[k] = data[k]
 
     import os as _os
-    adapters = passthru.get('debug_adapters')
-    if isinstance(adapters, dict):
-        for _lang, _entry in adapters.items():
-            if isinstance(_entry, dict) and isinstance(_entry.get('command'), list):
-                _entry['command'] = [
-                    _os.path.expanduser(_os.path.expandvars(_tok)) if isinstance(_tok, str) else _tok
-                    for _tok in _entry['command']
-                ]
+    for _block in ('language_servers', 'debug_adapters'):
+        entries = passthru.get(_block)
+        if isinstance(entries, dict):
+            for _entry in entries.values():
+                if isinstance(_entry, dict) and isinstance(_entry.get('command'), list):
+                    _entry['command'] = [
+                        _os.path.expanduser(_os.path.expandvars(_tok)) if isinstance(_tok, str) else _tok
+                        for _tok in _entry['command']
+                    ]
 
     return Config(llm=llm, vision=vision, **passthru)

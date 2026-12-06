@@ -1,5 +1,3 @@
-"""Call-hierarchy tool: inspect callers or callees of a symbol at a position."""
-
 from __future__ import annotations
 
 import os
@@ -8,24 +6,13 @@ from typing import Any
 
 from lsp.manager import LSPUnavailableError, path_to_uri
 from lsp.locations import format_location, symbol_kind_name
-from tools._sandbox import resolve_in_root
 from tools.base import Tool
 from tools.result import ToolResult
 
 
 class CallHierarchy(Tool):
-    """Requests call-hierarchy information from the language server for a given position.
-
-    The *path* parameter must be relative to the project root and point to an
-    existing file inside the sandbox.  *line* and *column* are 1-based.
-    *direction* specifies whether to find callers (``'incoming'``) or callees
-    (``'outgoing'``).
-
-    Returns the call-hierarchy items for the symbol at the given position.
-    """
-
     name = 'call_hierarchy'
-    parallel_safe = True  # read-only LSP query; doc-sync is lock-guarded (F3)
+    parallel_safe = True
     description = (
         'Inspect the call hierarchy of a symbol at a position in a file. '
         'Requires path, line (1-based), column (1-based), and direction. '
@@ -37,7 +24,10 @@ class CallHierarchy(Tool):
         'properties': {
             'path': {
                 'type': 'string',
-                'description': 'Path relative to the project root.',
+                'description': (
+                    'Path relative to the project root, or an absolute path '
+                    'anywhere.'
+                ),
             },
             'line': {
                 'type': 'integer',
@@ -61,26 +51,12 @@ class CallHierarchy(Tool):
     }
 
     def run(self, **kwargs: Any) -> ToolResult:
-        """Execute the call-hierarchy tool for the given position and direction.
-
-        Args:
-            **kwargs: Parsed from LLM function-call payload.  Requires ``path``
-                (str), ``line`` (int), ``column`` (int), and ``direction`` (str).
-
-        Returns:
-            A ``ToolResult`` with call-hierarchy items as its body on success,
-            or an error when validation fails or the language server is unavailable.
-        """
         raw_path = kwargs.get('path') if isinstance(kwargs.get('path'), str) else ''
         direction_raw = kwargs.get('direction')
         line_raw = kwargs.get('line')
         column_raw = kwargs.get('column')
 
-        # --- validate path ---------------------------------------------------
-        try:
-            resolved = resolve_in_root(Path.cwd(), raw_path)
-        except ValueError as exc:
-            return ToolResult.err(str(exc), code='path-escapes-root')
+        resolved = (Path.cwd() / Path(raw_path).expanduser()).resolve()
 
         if not resolved.exists() or not resolved.is_file():
             return ToolResult.err(
@@ -88,7 +64,6 @@ class CallHierarchy(Tool):
                 code='not-a-file',
             )
 
-        # --- validate direction ----------------------------------------------
         if direction_raw not in ('incoming', 'outgoing'):
             return ToolResult.err(
                 f'direction must be "incoming" or "outgoing", got {direction_raw!r}.',
@@ -96,7 +71,6 @@ class CallHierarchy(Tool):
             )
         direction: str = direction_raw  # type: ignore[assignment]
 
-        # --- validate line and column ----------------------------------------
         for label, value in [('line', line_raw), ('column', column_raw)]:
             if (
                 not isinstance(value, int)
@@ -111,7 +85,6 @@ class CallHierarchy(Tool):
         line: int = line_raw  # type: ignore[assignment]
         column: int = column_raw  # type: ignore[assignment]
 
-        # --- language server availability ------------------------------------
         import main as main_module  # pylint: disable=import-outside-toplevel
 
         if main_module.MANAGER is None:
@@ -138,11 +111,9 @@ class CallHierarchy(Tool):
                 code='lsp-unavailable',
             )
 
-        # --- ensure document is open/synced (thread-safe check-and-open) -----
         uri = path_to_uri(str(resolved))
         MANAGER.ensure_document_open(str(resolved))
 
-        # ---- Step 1: prepare call hierarchy ---------------------------------
         prepare_method = 'textDocument/prepareCallHierarchy'
         try:
             prepare_result = client.request(
@@ -173,7 +144,6 @@ class CallHierarchy(Tool):
         first_item = prepare_result[0]
         item_name = first_item.get('name', 'unknown')
 
-        # ---- Step 2: request incoming or outgoing calls ---------------------
         if direction == 'incoming':
             call_method = 'callHierarchy/incomingCalls'
             header_prefix = 'incoming calls to'
@@ -205,7 +175,6 @@ class CallHierarchy(Tool):
             else:
                 return ToolResult.ok(f'no outgoing calls from {item_name}')
 
-        # ---- Render ---------------------------------------------------------
         lines = [f'{header_prefix} {item_name}:']
         for entry in call_result:
             if not isinstance(entry, dict):

@@ -60,6 +60,8 @@ An optional `vision` block — a sibling of `llm`, with the same keys, pointing 
 
 The rest of the config (linters, language servers, debug adapters) comes pre-filled with sensible defaults. See `config.example.json` for all options.
 
+A `language_servers` entry can also carry `initialization_options` (sent in `initialize` and returned for `workspace/configuration` requests) and `wait_until_quiescent` (hold every query until the server reports `experimental/serverStatus` with `quiescent: true`, at most 120 seconds). The Rust entry uses both: install the server with `rustup component add rust-analyzer` and point `command` at the binary inside the stable toolchain (`rustup which rust-analyzer --toolchain stable` prints it). Going through the rustup shim breaks in projects that pin a toolchain: the shim looks for rust-analyzer in the pinned toolchain, and `rustup run stable` forces the stable compiler onto the project's own cargo builds. The Rust entry searches dependency crates for symbols and runs clippy when a file is saved.
+
 ### 3a. Run as an MCP server (recommended for orchestrators)
 
 ```bash

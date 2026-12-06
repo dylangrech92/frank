@@ -25,12 +25,23 @@ class _Pending:
 
 
 class LSPClient:
-    def __init__(self, command: list[str], root_path: str, name: str | None = None) -> None:
+    def __init__(
+        self,
+        command: list[str],
+        root_path: str,
+        name: str | None = None,
+        initialization_options: dict[str, Any] | None = None,
+        wait_until_quiescent: bool = False,
+    ) -> None:
         self.name = name or command[0]
         self._lock = threading.Lock()
         self._pending: dict[int, _Pending] = {}
         self._notifications: dict[str, Callable[[Any], None]] = {}
         self._next_id: itertools.count[int] = itertools.count(1)
+        self._initialization_options = initialization_options
+        self._wait_until_quiescent = wait_until_quiescent
+        self.server_status: dict[str, Any] | None = None
+        self._quiescent = threading.Event()
 
         self._proc = subprocess.Popen(
             command,
@@ -65,7 +76,10 @@ class LSPClient:
 
                 if method == "workspace/configuration":
                     items = params.get("items", []) if params else []
-                    result = [{} for _ in items]  # type: ignore[assignment]
+                    if self._initialization_options is not None:
+                        result = [dict(self._initialization_options) for _ in items]  # type: ignore[assignment]
+                    else:
+                        result = [{} for _ in items]  # type: ignore[assignment]
                 elif method in ("client/registerCapability", "client/unregisterCapability"):
                     pass
                 elif method == "window/workDoneProgress/create":
@@ -82,6 +96,10 @@ class LSPClient:
                     write_message(self._proc.stdin, reply, self._lock)
                 except (BrokenPipeError, OSError):
                     pass
+                return
+
+            if msg["method"] == "experimental/serverStatus":
+                self._handle_server_status(msg.get("params"))
                 return
 
             handler = self._notifications.get(msg["method"])
@@ -140,6 +158,9 @@ class LSPClient:
         params: Any,
         timeout: float = 10.0,
     ) -> Any:
+        if self._wait_until_quiescent and method not in ("initialize", "shutdown"):
+            self._quiescent.wait(timeout=120.0)
+
         req_id = next(self._next_id)
         pending = _Pending()
         self._pending[req_id] = pending
@@ -189,6 +210,14 @@ class LSPClient:
     def on_notification(self, method: str, callback: Callable[[Any], None]) -> None:
         self._notifications[method] = callback
 
+    def _handle_server_status(self, params: Any) -> None:
+        status = params if isinstance(params, dict) else {}
+        self.server_status = status
+        if status.get("quiescent"):
+            self._quiescent.set()
+        else:
+            self._quiescent.clear()
+
     def initialize(self) -> dict[str, Any]:
         root_uri = pathlib.Path(self._root_path).as_uri()
         base_name = os.path.basename(root_uri.split("://")[1].rstrip("/"))
@@ -207,8 +236,12 @@ class LSPClient:
                     "configuration": True,
                     "workspaceFolders": True,
                 },
+                "experimental": {"serverStatusNotification": True},
             },
         }
+
+        if self._initialization_options is not None:
+            params["initializationOptions"] = self._initialization_options
 
         result = self.request("initialize", params, timeout=30.0)  # type: ignore[arg-type]
         if result is None:  # type: ignore[unreachable]

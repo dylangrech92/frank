@@ -1,5 +1,3 @@
-"""Get diagnostics tool: reports language-server diagnostics for the project or a file."""
-
 from __future__ import annotations
 
 import os
@@ -13,28 +11,12 @@ from tools.result import ToolResult
 
 
 class GetDiagnostics(Tool):
-    """Reports LSP diagnostics for every open file in the sandbox.
-
-    When *path* is given, only diagnostics whose resolved path ends with that
-    string are included.
-
-    The body is one line per diagnostic::
-
-        <relative-path>:<line>:<col> <severity-word> [deprecated] <message>
-
-    The ``[deprecated]`` marker is only present when the diagnostic carries
-    the LSP ``DiagnosticTag.Deprecated`` tag (requires a language server that
-    emits diagnostic tags -- see ``lsp/client.py``'s ``tagSupport``
-    capability declaration). The line is followed by a summary line
-    ``-- N diagnostics``.  Meta carries the total count as ``{'count': N}``.
-    """
-
     name = 'get_diagnostics'
     description = (
         'Report current language-server diagnostics for the project or a single file. '
         'When path is given, restrict to diagnostics whose path ends with that string.'
     )
-    parallel_safe = True  # reads the Condition-guarded diagnostics STORE only
+    parallel_safe = True
     parameters: dict[str, Any] = {
         'type': 'object',
         'properties': {
@@ -47,16 +29,6 @@ class GetDiagnostics(Tool):
     }
 
     def run(self, **kwargs: Any) -> ToolResult:
-        """Execute the tool, returning current LSP diagnostics.
-
-        Args:
-            **kwargs: Parsed from LLM function-call payload.  Expects optional
-                ``path`` (str) to filter diagnostics by path suffix.
-
-        Returns:
-            A ``ToolResult`` with formatted diagnostic lines as its body on success,
-            or an error when the language server is unavailable (code ``lsp-unavailable``).
-        """
         import main as main_module  # pylint: disable=import-outside-toplevel
 
         if main_module.MANAGER is None:
@@ -65,15 +37,43 @@ class GetDiagnostics(Tool):
                 code='lsp-unavailable',
             )
 
+        manager = main_module.MANAGER
         file_filter = kwargs.get('path')
+
+        if isinstance(file_filter, str) and file_filter:
+            suffix = Path(file_filter).suffix
+            if suffix:
+                language = manager.language_for_path(file_filter)
+                if language is None or language not in manager._config_servers:
+                    return ToolResult.err(
+                        f'no language server is configured for {suffix!r} files, '
+                        f'so diagnostics for {file_filter!r} are unavailable',
+                        code='lsp-unavailable',
+                    )
+
+        health_lines: list[str] = []
+        for language, client in sorted(manager.snapshot_clients(),
+                                       key=lambda pair: pair[0]):
+            status = getattr(client, 'server_status', None)
+            if not isinstance(status, dict):
+                continue
+            health = status.get('health')
+            if health in (None, 'ok'):
+                continue
+            health_lines.append(
+                f'{language} language server {health}: {status.get("message", "")}'
+            )
+
         pairs = STORE.full(file_filter=file_filter)
 
         if not pairs:
             if file_filter:
-                return ToolResult.ok(f'no diagnostics for {file_filter!r}')
-            return ToolResult.ok('no diagnostics')
+                return ToolResult.ok(
+                    '\n'.join(health_lines + [f'no diagnostics for {file_filter!r}'])
+                )
+            return ToolResult.ok('\n'.join(health_lines + ['no diagnostics']))
 
-        root = Path(main_module.MANAGER._root_path)
+        root = Path(manager._root_path)
         severity_map = {1: 'error', 2: 'warning', 3: 'info', 4: 'hint'}
 
         lines: list[str] = []
@@ -101,4 +101,4 @@ class GetDiagnostics(Tool):
         n = len(lines)
         lines.append(f'-- {n} diagnostics')
 
-        return ToolResult.ok('\n'.join(lines), count=n)
+        return ToolResult.ok('\n'.join(health_lines + lines), count=n)

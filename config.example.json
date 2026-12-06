@@ -27,7 +27,15 @@
     "php":        {"command": ["intelephense", "--stdio"]},
     "html":       {"command": ["vscode-html-language-server", "--stdio"]},
     "css":        {"command": ["vscode-css-language-server", "--stdio"]},
-    "scss":       {"command": ["vscode-css-language-server", "--stdio"]}
+    "scss":       {"command": ["vscode-css-language-server", "--stdio"]},
+    "rust": {
+      "command": ["~/.rustup/toolchains/stable-aarch64-apple-darwin/bin/rust-analyzer"],
+      "wait_until_quiescent": true,
+      "initialization_options": {
+        "check": {"command": "clippy"},
+        "workspace": {"symbol": {"search": {"scope": "workspace_and_dependencies", "kind": "all_symbols"}}}
+      }
+    }
   },
   "debug_adapters": {
     "python":     {"command": ["python3", "-m", "debugpy.adapter"]},

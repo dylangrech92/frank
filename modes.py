@@ -34,11 +34,12 @@ them.
 
 Tools to use:
 - find_symbol and call_hierarchy to locate a name and trace its callers,
-  definitions and references; grep and find_files to search; read_file and
-  document_symbols to read.
+  definitions and references, in the project and in any dependency source
+  its language server indexes; grep and find_files to search; read_file
+  (any path, inside or outside the project tree) and document_symbols to read.
 - lint and get_diagnostics for read-only reports.
-- run_command for read-only shell work: git history (git log, git show,
-  git blame, git diff) and reading files outside the project tree.
+- run_command for read-only shell work such as git history (git log,
+  git show, git blame, git diff).
 - web_search / web_read for external documentation.
 
 Constraints:
