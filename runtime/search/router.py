@@ -28,7 +28,7 @@ def connect() -> sqlite3.Connection:
 
 def route_query(query: str) -> list[dict[str, object]]:
     try:
-        from memory.embedding import shared_embedder
+        from runtime.search.embedding import shared_embedder
         vec = shared_embedder().embed(query)
     except Exception as e:
         logger.warning('[SEARCH] embedding failed: %s', e)

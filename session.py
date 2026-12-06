@@ -82,7 +82,6 @@ class Session:
         handover: str | None = None,
         handover_covers: int = 0,
         created_at: datetime | None = None,
-        episodic_watermark: int = 0,
     ) -> None:
         self.project_root = Path(project_root).resolve()
         self.model = model
@@ -114,8 +113,6 @@ class Session:
         self._summary_covers: int = summary_covers
         self._handover: str | None = handover
         self._handover_covers: int = handover_covers
-
-        self.episodic_watermark: int = episodic_watermark
 
         self.last_prompt_tokens: int | None = None
         self.turn_report: dict = {}
@@ -150,10 +147,8 @@ class Session:
 
         (
             messages, summary, summary_covers, handover, handover_covers,
-            created_at, episodic_watermark,
+            created_at,
         ) = _load_transcript(path)
-        if episodic_watermark is None:
-            episodic_watermark = len(messages)
 
         return cls(
             root,
@@ -166,7 +161,6 @@ class Session:
             handover=handover,
             handover_covers=handover_covers,
             created_at=created_at,
-            episodic_watermark=episodic_watermark,
         )
 
     def append_user(self, text: str) -> None:
@@ -249,10 +243,6 @@ class Session:
         self._handover = handover_text
         self._handover_covers = covers_count
 
-    def set_episodic_watermark(self, count: int) -> None:
-        self.episodic_watermark = count
-        self._persist()
-
     def assemble_context(self) -> List[Dict[str, str]]:
         return session_context.assemble_context(self, CONTEXT_PROVIDERS)
 
@@ -291,7 +281,6 @@ class Session:
             summary_covers=self._summary_covers,
             handover=self._handover,
             handover_covers=self._handover_covers,
-            episodic_watermark=self.episodic_watermark,
         )
 
     def record_llm_call(

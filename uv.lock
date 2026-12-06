@@ -317,11 +317,6 @@ dependencies = [
     { name = "transformers", version = "5.26.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
 ]
 
-[package.dev-dependencies]
-dev = [
-    { name = "pyyaml" },
-]
-
 [package.metadata]
 requires-dist = [
     { name = "ddgs", specifier = ">=9.16.1" },
@@ -336,9 +331,6 @@ requires-dist = [
     { name = "sqlite-vec", specifier = ">=0.1.9" },
     { name = "transformers", specifier = ">=5.20.2" },
 ]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pyyaml" }]
 
 [[package]]
 name = "colorama"

@@ -12,8 +12,6 @@ _HANDOVER_FRAME = (
 
 _SUMMARY_FRAME = "Summary of the earlier conversation (older turns compacted to fit context):\n\n"
 
-_ORIENTATION_FRAME = "Orientation for the task below, from the harness's memory of this project:\n\n"
-
 
 def task_index(messages: List[Dict[str, Any]]) -> int:
     for i in range(len(messages) - 1, -1, -1):
@@ -68,9 +66,6 @@ def assemble_context(
         view = collapse_turns(messages[covers:])
     else:
         view = collapse_turns(messages[covers:task])
-        orientation = getattr(session, "_orientation_block", "") or ""
-        if orientation:
-            view.append({"role": "user", "content": _ORIENTATION_FRAME + orientation})
         view.append(messages[task])
         if session._handover and task < session._handover_covers:
             view.append({"role": "user", "content": _HANDOVER_FRAME + session._handover})

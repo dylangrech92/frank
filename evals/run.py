@@ -1,21 +1,4 @@
 #!/usr/bin/env python3
-"""Repeatable eval harness runner for coding_agent (H4).
-
-Replays the scenarios declared in ``evals/scenarios.py`` against a real
-``main.py`` REPL session (live LLM endpoint, config-driven) or, in
-``--smoke`` mode, against a canned stub subprocess so the check-evaluation
-and table-rendering plumbing can be verified offline with no network calls.
-
-Usage:
-    python3 evals/run.py                  # run every scenario (live)
-    python3 evals/run.py --list            # list scenario names + descriptions
-    python3 evals/run.py --only oversize   # run scenarios whose name contains 'oversize'
-    python3 evals/run.py --timeout 600     # override the per-scenario timeout
-    python3 evals/run.py --smoke           # offline plumbing check, no LLM calls
-
-Exit code is 0 iff every selected scenario passes, 1 otherwise.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -37,29 +20,12 @@ sys.path.insert(0, str(REPO_ROOT))
 import stats  # noqa: E402
 from scenarios import SCENARIOS  # noqa: E402
 
-# An eval run is not usage, so nothing it does may reach the stats ledger. Set
-# at import, before any scenario spawns, because every subprocess this module
-# starts -- live main.py runs and inline check scripts alike -- inherits this
-# environment; setting it inside main() would miss nothing today but would
-# break the moment a scenario is launched from anywhere else in this module.
 os.environ[stats.DISABLE_ENV] = "1"
 
 DEFAULT_TIMEOUT = 420
 
 
 def _validate_scenarios(scenarios: list[dict]) -> None:
-    """Fail loudly at import time if a live (non-inline) scenario has no valid mode.
-
-    A live scenario launches main.py, which now requires ``--mode`` for every
-    agent-launching run (research/code/test/performance_debug fix the exact
-    tool set for the whole process — see modes.py). A scenario missing
-    ``mode`` would otherwise either crash main.py's argv parsing at run time
-    with an error far from its cause, or — worse, if a blanket default were
-    used instead — silently hand the scenario the wrong toolset and change
-    what it measures without anyone noticing. Refusing to run at all is
-    strictly better than guessing, so this runs unconditionally on import
-    (including under --list), not just before a live run.
-    """
     from modes import mode_names
 
     valid_modes = set(mode_names())
@@ -83,14 +49,7 @@ def _validate_scenarios(scenarios: list[dict]) -> None:
 _validate_scenarios(SCENARIOS)
 
 
-# =============================================================================
-# Config merging
-# =============================================================================
-
-
 def deep_merge(base: dict, override: dict) -> dict:
-    """Recursively merge *override* onto a copy of *base*; nested dicts merge,
-    everything else (scalars, lists) is replaced wholesale by *override*'s value."""
     merged = dict(base)
     for key, value in override.items():
         if key in merged and isinstance(merged[key], dict) and isinstance(value, dict):
@@ -101,7 +60,6 @@ def deep_merge(base: dict, override: dict) -> dict:
 
 
 def build_config(scenario: dict) -> dict:
-    """Return the merged config dict for *scenario* (repo config.json + overrides)."""
     base_cfg = json.loads((REPO_ROOT / "config.json").read_text(encoding="utf-8"))
     overrides = scenario.get("config", "default")
     if overrides in (None, "default"):
@@ -109,13 +67,7 @@ def build_config(scenario: dict) -> dict:
     return deep_merge(base_cfg, overrides)
 
 
-# =============================================================================
-# Fixture setup
-# =============================================================================
-
-
 def _generate_bigfile(path: Path, target_bytes: int) -> None:
-    """Write a ~*target_bytes*-byte python-ish text file to *path*."""
     header = '"""Generated oversize fixture module for evals — not meant to be imported."""\n\n'
     chunks = [header]
     total = len(header)
@@ -129,7 +81,6 @@ def _generate_bigfile(path: Path, target_bytes: int) -> None:
 
 
 def materialize_setup(setup: dict, project_dir: Path) -> None:
-    """Write every fixture file declared in *setup* into *project_dir*."""
     for rel_path, content in setup.items():
         if rel_path == "bigfile_bytes":
             continue
@@ -141,11 +92,6 @@ def materialize_setup(setup: dict, project_dir: Path) -> None:
         _generate_bigfile(project_dir / "bigfile.py", int(setup["bigfile_bytes"]))
 
 
-# =============================================================================
-# Check evaluation
-# =============================================================================
-
-
 def _stream_text(check: dict, stdout_text: str, stderr_text: str) -> str:
     return stdout_text if check.get("stream") == "stdout" else stderr_text
 
@@ -153,13 +99,6 @@ def _stream_text(check: dict, stdout_text: str, stderr_text: str) -> str:
 def run_checks(
     scenario: dict, stdout_text: str, stderr_text: str, project_dir: Path
 ) -> tuple[list[str], list[str]]:
-    """Evaluate every check in *scenario* against the captured run.
-
-    Returns:
-        ``(failed, notes)`` — human-readable failure descriptions for checks
-        that did not pass, and informational note strings for any
-        ``regex-note`` checks (which never contribute to failure).
-    """
     failed: list[str] = []
     notes: list[str] = []
 
@@ -220,19 +159,7 @@ def run_checks(
     return failed, notes
 
 
-# =============================================================================
-# Scenario execution
-# =============================================================================
-
-
 def build_live_cmd(scenario: dict, cfg_path: Path, smoke: bool) -> list[str]:
-    """Build the child-process argv for one live (non-inline) scenario run.
-
-    Every live scenario must declare a ``mode`` (validated at import time by
-    ``_validate_scenarios``); that mode is threaded through as ``--mode`` for
-    both the smoke-stub branch and the real ``main.py`` branch so the two
-    stay symmetric and neither path can silently launch modeless.
-    """
     mode = scenario["mode"]
     if smoke:
         return [
@@ -256,7 +183,6 @@ def build_live_cmd(scenario: dict, cfg_path: Path, smoke: bool) -> list[str]:
 
 
 def run_live_scenario(scenario: dict, timeout: int, smoke: bool) -> dict:
-    """Run one non-inline scenario in a fresh temp project dir and score it."""
     project_dir = Path(tempfile.mkdtemp(prefix=f"evalproj-{scenario['name']}-"))
     try:
         materialize_setup(scenario.get("setup", {}) or {}, project_dir)
@@ -281,8 +207,6 @@ def run_live_scenario(scenario: dict, timeout: int, smoke: bool) -> dict:
             )
             stdout_text, stderr_text = proc.stdout, proc.stderr
         except subprocess.TimeoutExpired as exc:
-            # TimeoutExpired carries the partial output as *bytes* even when
-            # the run was started with text=True (CPython quirk) — decode.
             def _as_text(data: bytes | str | None) -> str:
                 if data is None:
                     return ""
@@ -311,7 +235,6 @@ def run_live_scenario(scenario: dict, timeout: int, smoke: bool) -> dict:
 
 
 def run_inline_scenario(scenario: dict, timeout: int) -> dict:
-    """Run a dispatch-level ``inline`` scenario as a standalone script."""
     script_path = EVALS_DIR / scenario["inline"]
     env = dict(os.environ)
     existing_pp = env.get("PYTHONPATH", "")
@@ -345,11 +268,6 @@ def run_inline_scenario(scenario: dict, timeout: int) -> dict:
     }
 
 
-# =============================================================================
-# Reporting
-# =============================================================================
-
-
 def write_transcript(results_dir: Path, name: str, stdout_text: str, stderr_text: str) -> None:
     results_dir.mkdir(parents=True, exist_ok=True)
     (results_dir / f"{name}.out.txt").write_text(stdout_text, encoding="utf-8")
@@ -369,11 +287,6 @@ def print_table(results: list[dict]) -> None:
             print(f"{' ' * name_width}          {extra}")
         for note in r.get("notes", []):
             print(f"{' ' * name_width}          {note}")
-
-
-# =============================================================================
-# Main
-# =============================================================================
 
 
 def main() -> int:

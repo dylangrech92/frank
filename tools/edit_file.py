@@ -1,7 +1,6 @@
-"""Edit file tool: replaces exactly one occurrence of a literal string in a file."""
-
 from __future__ import annotations
 
+import difflib
 from typing import Any
 
 from tools._edit import (
@@ -13,22 +12,48 @@ from tools._edit import (
 from tools.base import Tool
 from tools.result import ToolResult
 
+_PREVIEW_LIMIT = 60
+
+
+def _quote_start(text: str) -> str:
+    head = text if len(text) <= _PREVIEW_LIMIT else text[:_PREVIEW_LIMIT] + '...'
+    return repr(head)
+
+
+def _validate_edits(edits: Any, raw_path: str) -> ToolResult | None:
+    if not isinstance(edits, list) or not edits:
+        return ToolResult.err(
+            f'edit_file needs edits: a non-empty list of {{"search": ..., "replace": ...}} objects for {raw_path}.',
+            code='bad-arguments',
+            hint='Pass at least one edit; put every change to this file in the one edits list.',
+        )
+    for idx, edit in enumerate(edits, 1):
+        if not isinstance(edit, dict):
+            return ToolResult.err(
+                f'Edit {idx} of {len(edits)} must be an object with "search" and "replace" string fields, got {type(edit).__name__}.',
+                code='bad-arguments',
+            )
+        if not isinstance(edit.get('search'), str):
+            return ToolResult.err(
+                f'Edit {idx} of {len(edits)} is missing a string "search" field.',
+                code='bad-arguments',
+            )
+        if not isinstance(edit.get('replace'), str):
+            return ToolResult.err(
+                f'Edit {idx} of {len(edits)} is missing a string "replace" field; pass "" to delete the match.',
+                code='bad-arguments',
+            )
+    return None
+
 
 class EditFile(Tool):
-    """Replaces exactly one occurrence of a literal string in a file.
-
-    Refuses to perform the replacement when the search string matches zero times
-    or more than once -- every match must be unique for safety.  The path must be
-    the raw file text -- do not include read_file's display-only line-number
-    prefixes.
-    """
 
     name = 'edit_file'
     description = (
-        'Replaces exactly one occurrence of a literal string in a single file. '
-        'Refuses when the match is not unique. The search string must be the raw file text — '
-        "do not include read_file's display-only line-number prefixes (the '     1\\t' column). "
-        'Pass an empty string as ``replace`` to delete the matched text. The path must be relative to the project root.'
+        'Edit a single file with a list of literal search/replace edits — put all the changes '
+        'you want in ONE call. Each search is literal, whitespace-significant, and must match '
+        'the file exactly once. Edits apply in order, all or nothing: if one fails, nothing is '
+        'written. The result is a before/after diff with line numbers.'
     )
     alternative = 'write_file'
     parameters: dict[str, Any] = {
@@ -36,92 +61,110 @@ class EditFile(Tool):
         'properties': {
             'path': {
                 'type': 'string',
-                'description': 'Path relative to the project root of the file to edit.',
+                'description': 'Path relative to the project root of the single file to edit.',
             },
-            'search': {
-                'type': 'string',
-                'description': 'The exact literal text to find in the file.',
-            },
-            'replace': {
-                'type': 'string',
-                'description': 'The replacement text. An empty string deletes the matched text.',
+            'edits': {
+                'type': 'array',
+                'description': (
+                    'The edits to apply to this file, in order. All changes to a file go in this one list.'
+                ),
+                'minItems': 1,
+                'items': {
+                    'type': 'object',
+                    'properties': {
+                        'search': {
+                            'type': 'string',
+                            'description': (
+                                'The exact literal text to find. Whitespace-significant; must appear '
+                                'exactly once in the file as it stands after the earlier edits.'
+                            ),
+                        },
+                        'replace': {
+                            'type': 'string',
+                            'description': (
+                                'The replacement text. Whitespace-significant. '
+                                'An empty string deletes the matched text.'
+                            ),
+                        },
+                    },
+                    'required': ['search', 'replace'],
+                },
             },
         },
-        'required': ['path', 'search', 'replace'],
+        'required': ['path', 'edits'],
     }
 
     def run(self, **kwargs: Any) -> ToolResult:
-        """Execute the tool, replacing exactly one occurrence of a literal string.
-
-        Args:
-            **kwargs: Parsed from LLM function-call payload. Expects ``path``
-                (required, relative to project root), ``search`` (required, the exact
-                literal text to find), and ``replace`` (required; empty string
-                means delete the match).
-
-        Returns:
-            A ``ToolResult`` describing the single replacement on success, or an error
-            when the path escapes root, the file does not exist/is not a file, the
-            match count is zero, or the match is not unique.
-        """
         path_arg = kwargs.get('path')
         raw_path = path_arg if isinstance(path_arg, str) else ''
-        search = kwargs.get('search', '')
-        replace = kwargs.get('replace', '')
+        edits = kwargs.get('edits')
 
-        # Resolve under root and confirm the target is an existing regular file.
         resolved, error = resolve_existing_file(raw_path)
         if error is not None:
             return error
         assert resolved is not None
 
-        # Refuse to edit against a stale or never-read view of the file --
-        # another process may have changed it since this session last saw it.
         stale_error = freshness_gate(resolved, raw_path)
         if stale_error is not None:
             return stale_error
 
-        # Read the file as UTF-8
+        invalid = _validate_edits(edits, raw_path)
+        if invalid is not None:
+            return invalid
+        assert isinstance(edits, list)
+
         content = resolved.read_text(encoding='utf-8')
 
-        # Count occurrences of the search string
-        count = content.count(search)
-
-        if count == 0:
-            hint = (
-                "Check the exact text with read_file. The search text must not include "
-                "read_file's display-only line-number prefixes (the '     1\\t' column)."
-            )
-            if looks_line_numbered(search):
+        new_content = content
+        total = len(edits)
+        for idx, edit in enumerate(edits, 1):
+            search = edit['search']
+            replace = edit['replace']
+            count = new_content.count(search)
+            if count == 0:
                 hint = (
-                    "Your search text includes read_file's line-number prefixes "
-                    "(the '     1\\t' column) — those are display-only. Strip them so "
-                    "the search matches the real file content."
+                    "Check the exact text with read_file. The search text must not include "
+                    "read_file's display-only line-number prefixes (the '     1\\t' column)."
                 )
-            return ToolResult.err(
-                f'The search string was not found in {raw_path}.',
-                code='not-found',
-                hint=hint,
-            )
+                if looks_line_numbered(search):
+                    hint = (
+                        "Your search text includes read_file's line-number prefixes "
+                        "(the '     1\\t' column) — those are display-only. Strip them so "
+                        "the search matches the real file content."
+                    )
+                return ToolResult.err(
+                    f'Edit {idx} of {total}: the search string was not found in {raw_path}: {_quote_start(search)}',
+                    code='not-found',
+                    hint=hint,
+                )
+            if count > 1:
+                return ToolResult.err(
+                    (
+                        f'Edit {idx} of {total}: found {count} occurrences of the search string in '
+                        f'{raw_path}; the edit was refused because the match must be unique: '
+                        f'{_quote_start(search)}'
+                    ),
+                    code='not-unique',
+                    hint='Include more surrounding context in the search string.',
+                )
+            new_content = new_content.replace(search, replace, 1)
 
-        if count > 1:
-            return ToolResult.err(
-                (
-                    f'Found {count} occurrences of the search string in {raw_path}; '
-                    f'replacement was refused because the match must be unique.'
-                ),
-                code='not-unique',
-                hint='Include more surrounding context in the search string.',
+        if new_content == content:
+            body = f'Applied {total} edits to {raw_path}; the file content is unchanged.'
+        else:
+            diff_text = '\n'.join(
+                difflib.unified_diff(
+                    content.splitlines(),
+                    new_content.splitlines(),
+                    fromfile=raw_path,
+                    tofile=raw_path,
+                    lineterm='',
+                )
             )
+            body = f'Applied {total} edits to {raw_path}.\n{diff_text}'
 
-        # Exactly one occurrence: perform the replacement
-        new_content = content.replace(search, replace, 1)
         resolved.write_text(new_content, encoding='utf-8')
 
-        # Re-stamp the read registry and emit exactly one mutation event.
         finalize_write(resolved)
 
-        return ToolResult.ok(
-            f'Replaced 1 occurrence in {raw_path}.',
-            occurrences=1,
-        )
+        return ToolResult.ok(body, occurrences=total)

@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 
+# Bug reported on 2026-08-02: a search pattern starting with a dash was parsed as a ripgrep flag and the run concluded the harness was broken.
 def main() -> int:
     from tools import registry
     from tools.registry import dispatch

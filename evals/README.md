@@ -71,13 +71,19 @@ Scenarios are declared in `evals/scenarios.py` as plain dicts appended to
 
 A scenario can instead set `inline: '<script>.py'` (a script under `evals/`)
 to run a deterministic check with no network involved at all — the script is
-run directly and must exit `0` to pass. Two flavours:
+run directly and must exit `0` to pass. Every inline script replays a bug that
+actually happened, and carries exactly one comment: the
+`# Bug reported on <YYYY-MM-DD>: <summary>` marker line directly above its
+entry `main()`. Two flavours:
 
-- **Dispatch-level** checks poke a single subsystem directly (no LLM at all).
-  This is how loop-guard steering is covered, since a cooperative model will
-  not reliably repeat an identical failing call twice in a live session.
+- **Dispatch-level** checks poke a single subsystem directly (no LLM at all):
+  `tests/argument_validation.py`, `tests/diagnostics_delta.py`, `tests/grep_dash_pattern.py`,
+  `tests/grep_long_line.py`. A cooperative model will not reliably repeat an
+  identical failing call twice in a live session, so these paths are only
+  reachable this way.
 - **End-to-end** checks drive the real turn loop (`agent.handle_user_message`)
   with a scripted stub LLM (see `evals/_stub.py`), so a whole guarantee is
-  exercised offline and deterministically. This is how the escalation ladder
-  and mid-turn compaction are covered — a live model's verbosity (and thus
-  whether compaction even triggers) is far too variable to gate on.
+  exercised offline and deterministically: `tests/llm_stream_stall.py`,
+  `tests/runaway_bounds.py`, `tests/steer_scaffolding.py`. A live model's verbosity (and
+  thus whether a runaway turn or a stalled stream even appears) is far too
+  variable to gate on.

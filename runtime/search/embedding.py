@@ -123,7 +123,7 @@ class EmbeddingService:
                     import sys as _sys
 
                     _sys.stderr.write(
-                        f"[memory] Downloading gte-modernbert-base ONNX to {model_dir or os.path.dirname(onnx_path)} ...\n"
+                        f"[embeddings] Downloading gte-modernbert-base ONNX to {model_dir or os.path.dirname(onnx_path)} ...\n"
                     )
                     if model_dir is None:
                         model_dir = str(onnx_path.parent)
@@ -157,7 +157,7 @@ class EmbeddingService:
             except Exception as exc:
                 self._failed = True
                 print(
-                    f"[memory] embeddings unavailable, falling back to FTS-only keyword recall: {exc}",
+                    f"[embeddings] unavailable, web_search provider routing degrades to no-route: {exc}",
                     file=sys.stderr,
                 )
                 return False

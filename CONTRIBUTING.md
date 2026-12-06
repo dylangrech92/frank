@@ -12,7 +12,7 @@ PRs that are not linked to a prior discussion in an issue will be closed.
 
 ## Why?
 
-This keeps the project cohesive. Many changes touch the agent loop, tool registry, or memory subsystem where small surface-level edits can have subtle effects on LLM behaviour. Discussing first saves everyone time.
+This keeps the project cohesive. Many changes touch the agent loop, tool registry, or context assembly, where small surface-level edits can have subtle effects on LLM behaviour. Discussing first saves everyone time.
 
 ## Bug reports
 

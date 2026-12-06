@@ -62,8 +62,7 @@ def _nudge_steer_index(messages: list[dict]) -> int:
 def check_e2e_scaffolding_survives() -> list[str]:
     import agent
     import tools.registry as registry
-    from evals._stub import _StubClient, disable_memory_hooks
-    disable_memory_hooks()
+    from evals._stub import _StubClient
     from session import Session
 
     saved_mode = registry.current_mode()
@@ -218,6 +217,7 @@ def check_prune_keeps_in_turn_steer() -> list[str]:
     return failures
 
 
+# Bug reported on 2026-07-10: a mid-turn steer collapsed the in-flight turn's own tool scaffolding, three context wipes per run.
 def main() -> int:
     all_failures: list[str] = []
     for label, fn in (

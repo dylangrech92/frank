@@ -61,8 +61,9 @@ CODE_MODE = """\
 Make precise, minimal code changes that satisfy the task.
 
 Tools to use:
-- edit_file for targeted changes, write_file for new or fully rewritten files,
-  delete_file to remove one.
+- edit_file for targeted changes — put all edits to one file in that single
+  call's edits list; write_file for new or fully rewritten files, delete_file
+  to remove one.
 - run_command for builds, type checks, scripts and git.
 - verify_scratch to confirm the finished change works, with a throwaway
   snippet that runs outside the project tree.

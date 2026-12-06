@@ -29,15 +29,6 @@ def register_mode_provider() -> None:
     CONTEXT_PROVIDERS.append(lambda _session: mode.instructions)
 
 
-def session_start_jobs(session: Session) -> None:
-    try:
-        from memory.graph import register_graph_provider
-
-        register_graph_provider()
-    except Exception:
-        pass
-
-
 def _repair_interrupted_turn(session: Session) -> int:
     messages = session._messages
 
@@ -73,18 +64,6 @@ def _repair_interrupted_turn(session: Session) -> int:
         repaired += 1
 
     return repaired
-
-
-def session_end_jobs(session: Session, client: LLMClient) -> None:
-    try:
-        import memory.consolidation as consolidation
-
-        consolidation.drain_and_join()
-        last = consolidation.pop_last_run()
-        if last is not None:
-            print(f"consolidation: final pass {last}", file=sys.stderr)
-    except Exception as exc:
-        print(f"session-end-consolidation-error: {exc}", file=sys.stderr)
 
 
 SYSTEM_PROMPT = (
@@ -289,7 +268,6 @@ def main() -> None:
     exit_code = 0
     try:
         register_mode_provider()
-        session_start_jobs(session)
 
         global MANAGER
         manager = LSPManager(cfg.language_servers, project_root)
@@ -419,8 +397,6 @@ def main() -> None:
             DEBUG_MANAGER.stop()
 
         _browser_finish_run(session)
-
-        session_end_jobs(session, client)
     finally:
         session.close()
 

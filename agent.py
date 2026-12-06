@@ -142,40 +142,6 @@ def diagnostics_inject_summary(session: Session, baseline) -> None:
         print(f"diagnostics-inject-error: {exc}", file=sys.stderr, flush=True)
 
 
-def orientation_maybe_seed(session: Session) -> None:
-    try:
-        import memory.orientation as orientation
-
-        orientation.orientation_maybe_seed(session)
-    except Exception:
-        pass
-
-
-def consolidation_maybe_extract(session: Session, client: LLMClient) -> None:
-    try:
-        import memory.consolidation as consolidation
-    except Exception:
-        return
-
-    last = consolidation.pop_last_run()
-    if last is not None:
-        print(
-            f"consolidation: last pass ran={last.get('ran')} added={last.get('added')} "
-            f"updated={last.get('updated')} deleted={last.get('deleted')} "
-            f"decisions={last.get('decisions')} pivots={last.get('pivots')} "
-            f"reason={last.get('reason')}",
-            file=sys.stderr,
-        )
-
-    turn_report = dict(getattr(session, "turn_report", {}) or {})
-    messages_tail = list(session._messages[-consolidation.TRANSCRIPT_TAIL_MESSAGES :])
-    try:
-        consolidation.enqueue(str(session.project_root), turn_report, messages_tail, client)
-        print("consolidation: enqueued turn for background reconciliation", file=sys.stderr)
-    except Exception as exc:
-        print(f"consolidation-enqueue-error: {exc}", file=sys.stderr)
-
-
 def _dispatch_sequential_call(
     session: Session,
     state: "_TurnState",
@@ -370,7 +336,6 @@ def handle_user_message(
     on_delta: Callable[[str], None] | None = None,
 ) -> str:
     session.append_user(text)
-    orientation_maybe_seed(session)
 
     turn_report: dict = {
         "files_changed": [],
@@ -440,5 +405,4 @@ def handle_user_message(
             answer = _blocked_loop_giveup(session, state, on_delta)
             break
 
-    consolidation_maybe_extract(session, client)
     return answer

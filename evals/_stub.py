@@ -8,10 +8,6 @@ import stats
 
 os.environ[stats.DISABLE_ENV] = "1"
 
-from compaction import COMPACTION_SYSTEM_PROMPT, HANDOVER_PROMPT
-
-_SUMMARIZER_PROMPT_PREFIXES = (COMPACTION_SYSTEM_PROMPT[:32], HANDOVER_PROMPT[:32])
-
 _CALL_IDS = {"n": 0}
 
 
@@ -21,19 +17,8 @@ def _next_call_id(prefix: str) -> str:
 
 
 class _StubConfig:
-    """Minimal stand-in for LLMConfig — only ``context_limit`` is read."""
-
     def __init__(self, context_limit: int = 200_000) -> None:
         self.context_limit = context_limit
-
-
-def _is_summarizer_request(messages) -> bool:
-    if not messages:
-        return False
-    first, last = (m.get("content", "") if isinstance(m, dict) else "" for m in (messages[0], messages[-1]))
-    return (isinstance(first, str) and first.startswith(_SUMMARIZER_PROMPT_PREFIXES)) or (
-        isinstance(last, str) and last.startswith(HANDOVER_PROMPT[:32])
-    )
 
 
 class _StubClient:
@@ -41,19 +26,14 @@ class _StubClient:
         self,
         script: Sequence[Callable[[], object]],
         max_calls: int = 30,
-        context_limit: int = 200_000,
-        summarizer: Callable[[list], object] | None = None,
     ) -> None:
-        self.config = _StubConfig(context_limit)
+        self.config = _StubConfig()
         self._script = script
         self.calls = 0
         self._max_calls = max_calls
-        self._summarizer = summarizer
         self.requests: list[list[dict]] = []
 
     def chat(self, messages, tools=None, on_delta=None):
-        if self._summarizer is not None and _is_summarizer_request(messages):
-            return self._summarizer(messages)
         if self.calls >= self._max_calls:
             raise RuntimeError(
                 f"stub chat exceeded its {self._max_calls}-call self-cap — the "
@@ -97,10 +77,3 @@ def _final_answer_response(text: str):
         return ChatResponse(text=text, tool_calls=[])
 
     return factory
-
-
-def disable_memory_hooks() -> None:
-    import agent
-
-    agent.orientation_maybe_seed = lambda session: None  # noqa: E731
-    agent.consolidation_maybe_extract = lambda session, client: None  # noqa: E731

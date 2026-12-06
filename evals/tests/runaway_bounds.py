@@ -1,39 +1,3 @@
-"""Runaway-loop bounds, end-to-end through the real turn loop.
-
-``loop_guard_escalation.py`` covers the ladder that ends a turn *between* rounds.
-This covers the three ways a turn ran away regardless, each reproduced from a
-shape measured in this harness's own session logs and each driven through the
-real ``agent.handle_user_message`` with a stub LLM client (no network):
-
-    A. **Bounded round** — one assistant message carrying a burst of identical
-       calls. Measured live at 2,555 calls in a single message, 2,500 of them
-       byte-identical: the hard cap refused them one at a time (2,497 blocked
-       rows) but the round walked every single call, because the escalation
-       ladder is only consulted once the round returns. Asserts the round stops
-       dispatching at ``_BLOCKED_STREAK_CAP``, that the turn force-finalizes, and
-       that the transcript stays wire-legal — one tool result row per call id,
-       including for the calls that were never dispatched.
-
-    B. **Parallel batch hole** — the repeat cap used to live inline on the
-       sequential path only, so an all-``parallel_safe`` batch skipped it
-       entirely and then cleared ``blocked_streak`` as proof of progress.
-       Measured live at 102 byte-identical ``read_file`` calls in one turn
-       against a cap of 3. Asserts a batch holding a capped call is blocked and
-       the turn terminates.
-
-    C. **Narration runaway** — a model that re-emits identical prose while
-       varying its calls enough to stay under the identical-call tally. Measured
-       in three sessions (3x, 4x and 6x identical narration in one turn, every
-       one carrying tool calls). Asserts the turn force-finalizes, and — the
-       other half of the contract — that a *terminal* answer echoing earlier
-       narration is left alone, since an ending is not a loop.
-
-Exits 0 on success, 1 on any assertion failure or unexpected exception. Runs
-with the repo root on ``sys.path`` (evals/run.py inserts it before exec'ing this
-file); each check chdir's into its own throwaway temp project dir and restores
-the cwd afterward, and touches no repo files.
-"""
-
 from __future__ import annotations
 
 import os
@@ -46,7 +10,6 @@ from evals._stub import (
     _final_answer_response,
     _same_call_response,
     _StubClient,
-    disable_memory_hooks,
 )
 
 BURST = 500
@@ -61,13 +24,6 @@ def _count_rows(session, marker: str) -> int:
 
 
 def _protocol_failures(session) -> list[str]:
-    """Every tool_call id in an assistant row must have exactly one tool row.
-
-    The OpenAI wire protocol rejects a request whose assistant ``tool_calls``
-    entry has no matching tool message, and sessions are resumable — so a round
-    that stops early without emitting results for the calls it skipped leaves a
-    transcript that can never be sent again.
-    """
     failures: list[str] = []
     answered: dict[str, int] = {}
     for m in _tool_rows(session):
@@ -85,12 +41,6 @@ def _protocol_failures(session) -> list[str]:
 
 
 def _drive(prefix: str, script: list, max_calls: int = 30, mode: str = "research"):
-    """Run one turn against a stub client in a throwaway project dir.
-
-    Returns ``(answer, session, client)``. Consolidation and orientation are
-    disabled so the check stays offline and touches no memory.
-    """
-    disable_memory_hooks()
     import agent
     from session import Session
     from tools import registry
@@ -101,9 +51,7 @@ def _drive(prefix: str, script: list, max_calls: int = 30, mode: str = "research
     tmp = tempfile.mkdtemp(prefix=prefix)
     (Path(tmp) / "sub").mkdir()
     os.chdir(tmp)
-    original_consolidate = agent.consolidation_maybe_extract
     try:
-        agent.consolidation_maybe_extract = lambda *a, **kw: None
         session = Session(tmp, "test-model", "You are a test agent.")
         client = _StubClient(script, max_calls=max_calls)
         answer = agent.handle_user_message(
@@ -111,14 +59,12 @@ def _drive(prefix: str, script: list, max_calls: int = 30, mode: str = "research
         )
         return answer, session, client
     finally:
-        agent.consolidation_maybe_extract = original_consolidate
         os.chdir(original_cwd)
         if saved_mode is not None:
             registry.activate_mode(saved_mode)
 
 
 def check_bounded_round() -> list[str]:
-    """A. A burst of identical calls in ONE message stops at the streak cap."""
     import agent
 
     failures: list[str] = []
@@ -128,8 +74,6 @@ def check_bounded_round() -> list[str]:
     blocked = _count_rows(session, "loop-guard-blocked")
     abandoned = _count_rows(session, "round-abandoned")
     rows = len(_tool_rows(session))
-    # Counted by elimination: an identical repeat that dispatches is rendered as
-    # a dedup stub, not a success envelope, so there is no one marker to match.
     dispatched = rows - blocked - abandoned
 
     if dispatched != agent._REPEAT_CALL_CAP:
@@ -166,7 +110,6 @@ def check_bounded_round() -> list[str]:
 
 
 def check_parallel_batch_capped() -> list[str]:
-    """B. An all-parallel_safe batch is subject to the same repeat cap."""
     import agent
 
     failures: list[str] = []
@@ -174,7 +117,6 @@ def check_parallel_batch_capped() -> list[str]:
     from llm import ChatResponse, ToolCall
 
     def batch():
-        """One round: two identical-per-round parallel_safe calls."""
         return ChatResponse(
             text="",
             tool_calls=[
@@ -203,13 +145,10 @@ def check_parallel_batch_capped() -> list[str]:
 
 
 def check_narration_runaway() -> list[str]:
-    """C1. Identical prose on tool-bearing rounds force-finalizes the turn."""
     from turn.guards import _TEXT_RUNAWAY_CAP
 
     failures: list[str] = []
     narration = "Let me re-check the project layout before continuing."
-    # Every round calls a DIFFERENT path, so the identical-call tally never
-    # trips and only the repeated narration can end this turn.
     script = [
         _same_call_response("list_files", {"path": f"d{i}"}, text=narration)
         for i in range(12)
@@ -226,9 +165,6 @@ def check_narration_runaway() -> list[str]:
         failures.append(f"turn did not force-finalize on the narration loop: {answer!r}")
     if session.turn_report.get("answer") != answer:
         failures.append("turn_report['answer'] does not equal the returned answer")
-    # The looping round's assistant row must never reach the transcript: it
-    # carries tool_calls that were never dispatched, so leaving it would break a
-    # resumed session's next request.
     failures.extend(_protocol_failures(session))
     tool_rounds = sum(
         1 for m in session._messages if m.get("role") == "assistant" and m.get("tool_calls")
@@ -242,13 +178,6 @@ def check_narration_runaway() -> list[str]:
 
 
 def check_terminal_answer_not_killed() -> list[str]:
-    """C2. A final answer echoing earlier narration ends the turn normally.
-
-    The other half of the narration contract: the guard counts tool-BEARING
-    rounds only. A model that narrates a plan twice and then repeats that same
-    sentence as its final answer has finished, not looped, and must get its own
-    text back rather than a give-up.
-    """
     failures: list[str] = []
     narration = "I checked the layout and everything is where it should be."
     script = [
@@ -269,6 +198,7 @@ def check_terminal_answer_not_killed() -> list[str]:
     return failures
 
 
+# Bug reported on 2026-07-31: turns ran past every loop guard, with 2,555 tool calls in one message and 102 identical reads in one batch.
 def main() -> int:
     all_failures: list[str] = []
     for label, fn in (
@@ -279,7 +209,7 @@ def main() -> int:
     ):
         try:
             failures = fn()
-        except Exception as exc:  # a raised exception is itself a failure
+        except Exception as exc:
             failures = [f"{label} raised {type(exc).__name__}: {exc}"]
         for f in failures:
             print(f"FAIL [{label}]: {f}", file=sys.stderr)

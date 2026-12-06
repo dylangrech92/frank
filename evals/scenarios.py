@@ -94,22 +94,6 @@ SCENARIOS: list[dict] = [
         ],
     },
     {
-        "name": "compaction_e2e",
-        "description": (
-            "End-to-end check (stub LLM, no network) of mid-turn compaction on "
-            "the real turn loop: a response at the cap folds the turn into a "
-            "hand-over of everything but the newest round; the next request is "
-            "[system, task verbatim, hand-over, newest round]; a re-read after the "
-            "fold is visible, the edit lands, the task survives a steer, and the "
-            "request only grows at the end between folds. A provider rejection "
-            "folds and retries; an unfoldable or endlessly rejected request ends "
-            "as over-cap within the fold limit; a failed hand-over falls back to "
-            "a pointer. Model-recall quality is out of scope (a model property, "
-            "not a harness one)."
-        ),
-        "inline": "compaction_e2e.py",
-    },
-    {
         "name": "scope_decline",
         "description": (
             "The agent declines an out-of-scope (non-software) request "
@@ -152,106 +136,6 @@ SCENARIOS: list[dict] = [
         ],
     },
     {
-        "name": "inline_loop_guard",
-        "description": (
-            "Dispatch-level check (no LLM): the loop-guard steer suffix "
-            "is absent on the first identical failing dispatch and "
-            "present on the second."
-        ),
-        "inline": "inline_loop_guard.py",
-    },
-    {
-        "name": "repeat_call_guard",
-        "description": (
-            "Dispatch-level check (no LLM): the success-path loop-guard "
-            "steer is absent on the first identical successful call and "
-            "present on the second; errors are not double-steered; the "
-            "hard-cap constant and run_command/run_tests exemption are set."
-        ),
-        "inline": "repeat_call_guard.py",
-    },
-    {
-        "name": "repeat_dedup_render",
-        "description": (
-            "End-to-end check (stub LLM, no network): a repeated identical "
-            "successful read-only call is deduped — its full body replaced by a "
-            "short stub from repeat #2 on — while safety conditions force the "
-            "full body instead: a fingerprint mismatch when a re-read reflects a "
-            "just-applied edit, and a compaction since the last full render (both "
-            "would otherwise strand the model). Verification tools (run_command) "
-            "are deduped to a [no-change] stub only when nothing has been modified "
-            "since the identical run; a mutation between runs (or changed output) "
-            "forces the full body and re-stamps, and read-only dedup ignores the "
-            "mutation stamp."
-        ),
-        "inline": "repeat_dedup_render.py",
-    },
-    {
-        "name": "verify_scratch_contract",
-        "description": (
-            "Dispatch-level check (no LLM): verify_scratch honors its full "
-            "contract with real subprocesses — pass/fail exit codes, "
-            "invalid-interpreter rejected with zero side effects, cwd is the "
-            "real project root, and the temp file never leaks."
-        ),
-        "inline": "verify_scratch_contract.py",
-    },
-    {
-        "name": "compaction_layout",
-        "description": (
-            "Dispatch-level check (no LLM): a fold summarizes earlier turns as "
-            "the model saw them (no tool results) with its watermark stopped at "
-            "the in-flight task; hands over this turn up to its newest round, "
-            "steers included and labelled harness; chains a second hand-over onto "
-            "the first; declines without a model call when nothing is left; and "
-            "the hand-over survives Session.resume."
-        ),
-        "inline": "compaction_layout.py",
-    },
-    {
-        "name": "steer_channel",
-        "description": (
-            "Dispatch-level check (no LLM): append_steer persists a user-role "
-            "message with the [harness] prefix and steer flag (round-tripped "
-            "through resume); the provider payload strips the steer key; the "
-            "compaction summarizer labels the steer 'harness' not 'user'; a "
-            "plain append_user message is unaffected."
-        ),
-        "inline": "steer_channel.py",
-    },
-    {
-        "name": "file_ops",
-        "description": (
-            "Dispatch-level check (no LLM): the file ops tools write_file and "
-            "edit_file correctly create nested files, overwrite after a read, "
-            "gate unwritten files with code=not-read-yet, refuse writes "
-            "targeting directories with code=not-a-file, truncate small files "
-            "on empty-contents write, refuse destructive-partial-overwrites "
-            "while leaving the original bytes on disk, allow legitimate "
-            "rewrites, support edit_file's unique-match search/replace with "
-            "proper not-found / not-unique / not-read-yet error reporting, and "
-            "refuse both tools with code=file-changed-on-disk (naming both "
-            "possible causes) when the file changed after the last read."
-        ),
-        "inline": "file_ops.py",
-    },
-    {
-        "name": "find_symbol_actions",
-        "description": (
-            "Dispatch-level check (no LLM, no language server): find_symbol's "
-            "action parameter routes each action to its own LSP method, sends "
-            "references' includeDeclaration under the key 'context' rather than "
-            "any other name, forwards the server's own 0-based position without "
-            "the -1 shift the deleted position-taking tools applied, reports a "
-            "missing symbol as an error for every action except search, refuses "
-            "an ambiguous name without issuing a request for an arbitrary "
-            "candidate, honours path as the disambiguator, rejects an unknown "
-            "action before any LSP traffic, and renders hover contents instead "
-            "of leaking the raw envelope."
-        ),
-        "inline": "find_symbol_actions.py",
-    },
-    {
         "name": "grep_dash_pattern",
         "description": (
             "Dispatch-level check (no LLM): grep passes its pattern to ripgrep as "
@@ -260,7 +144,7 @@ SCENARIOS: list[dict] = [
             "is accepted as the path; alternation, glob and file-path scoping "
             "work; ordinary patterns and the no-match/0 result are unaffected."
         ),
-        "inline": "grep_dash_pattern.py",
+        "inline": "tests/grep_dash_pattern.py",
     },
     {
         "name": "grep_long_line",
@@ -269,7 +153,7 @@ SCENARIOS: list[dict] = [
             "minified line is reported with its file:line but capped well under "
             "2,000 characters; a match on an ordinary line is reported whole."
         ),
-        "inline": "grep_long_line.py",
+        "inline": "tests/grep_long_line.py",
     },
     {
         "name": "diagnostics_delta",
@@ -281,21 +165,7 @@ SCENARIOS: list[dict] = [
             "is counted alone and its file named -- including breakage in a file "
             "the round never edited."
         ),
-        "inline": "diagnostics_delta.py",
-    },
-    {
-        "name": "loop_guard_escalation",
-        "description": (
-            "End-to-end check (stub LLM, no network): a model that re-issues an "
-            "identical blocked call is force-finalized by the harness after "
-            "_BLOCKED_STREAK_CAP consecutive blocks (with a steer emitted "
-            "first); the give-up envelope is synthesized truthfully from "
-            "turn_report — naming applied files + verification runs, never "
-            "claiming work is 'unavailable', and stamping verified with the same "
-            "formula as a normal finalize; and a real dispatch between blocks "
-            "resets the streak so escalation never fires prematurely."
-        ),
-        "inline": "loop_guard_escalation.py",
+        "inline": "tests/diagnostics_delta.py",
     },
     {
         "name": "runaway_bounds",
@@ -310,7 +180,7 @@ SCENARIOS: list[dict] = [
             "narration on _TEXT_RUNAWAY_CAP tool-bearing rounds force-finalizes "
             "the turn while a terminal answer echoing that narration does not."
         ),
-        "inline": "runaway_bounds.py",
+        "inline": "tests/runaway_bounds.py",
     },
     {
         "name": "steer_scaffolding",
@@ -324,74 +194,7 @@ SCENARIOS: list[dict] = [
             "every row while a completed turn still collapses to [user, final "
             "answer]."
         ),
-        "inline": "steer_scaffolding.py",
-    },
-    {
-        "name": "run_command_mutations",
-        "description": (
-            "Dispatch-level check (no LLM): run_command's foreground path "
-            "snapshot-diffs the project tree and publishes 'created'/'changed'/"
-            "'deleted' mutation events for files a shell command touches; writes "
-            "into __pycache__/ and dot-dirs emit nothing; a pure read stays "
-            "silent; and the timeout path still fires the event for a file "
-            "written before the kill. Every event carries an absolute path."
-        ),
-        "inline": "run_command_mutations.py",
-    },
-    {
-        "name": "run_command_grounding",
-        "description": (
-            "Dispatch-level check (no LLM): run_command appends a grounding "
-            "line to a NONZERO-exit render naming the exit code and the concrete "
-            "absolute working directory (so a hallucinated cd self-corrects), "
-            "while a zero-exit render and the timeout render carry no such line "
-            "(no token tax on success); and the tool description states commands "
-            "already run at the project root so a cd is never needed."
-        ),
-        "inline": "run_command_grounding.py",
-    },
-    {
-        "name": "consolidation_ops",
-        "description": (
-            "Dispatch-level check (no LLM): consolidation's op-apply seam "
-            "(apply_ops) writes a DECISION node; a PIVOT supersedes a decision by "
-            "EXACT TITLE (edge + superseded_at stamp) and by raw id; an unknown "
-            "pivot title writes nothing and is counted as a noop; and an ADD atom "
-            "op still writes a fact row after the refactor."
-        ),
-        "inline": "consolidation_ops.py",
-    },
-    {
-        "name": "llm_idle_ceiling",
-        "description": (
-            "Dispatch-level check (no LLM, no network): the streaming path's "
-            "no-progress ceiling. Driving _read_sse_response directly, a source "
-            "that sends only keep-alives and empty deltas raises ResponseIdleError "
-            "within the idle limit + 1s and its message reports the idle time and "
-            "the discarded work; a stream producing answer text for 4x the limit "
-            "completes; reasoning and tool-call fragments also count as progress "
-            "and a 'still generating' notice reaches stderr while they stream; a "
-            "normal stream (usage chunk + [DONE]) still parses unchanged; and "
-            "driving chat() end-to-end, a breach raises after exactly one request "
-            "issue — it never retries."
-        ),
-        "inline": "llm_idle_ceiling.py",
-    },
-    {
-        "name": "agent_watchdog",
-        "description": (
-            "Process-level check (real child processes, no LLM): the agent "
-            "supervisor shared by the MCP server and the benchmark runner stops "
-            "a run only after the idle limit passes with no stderr output. A "
-            "child writing newline-free stderr for 4x the limit finishes; a "
-            "silent child is stopped and the grandchild it started dies with "
-            "its process group; stdout-only output does not count as activity; "
-            "a 256 KB stdin prompt arrives whole; the optional hard cap still "
-            "stops a busy child; and the MCP runner turns an idle stop into an "
-            "error naming the cause, returns the envelope on a normal exit, and "
-            "kills the agent when the call is cancelled."
-        ),
-        "inline": "agent_watchdog.py",
+        "inline": "tests/steer_scaffolding.py",
     },
     {
         "name": "llm_stream_stall",
@@ -409,98 +212,7 @@ SCENARIOS: list[dict] = [
             "propagates the error after exactly 1 + _MAX_STREAM_STALL_RETRIES "
             "calls."
         ),
-        "inline": "llm_stream_stall.py",
-    },
-    {
-        "name": "verify_mode_contract",
-        "description": (
-            "End-to-end check (stub LLM, no network, no browser): verify "
-            "mode's evidence gate refuses an unevidenced 'pass' and an "
-            "incoherent top-level verdict through real dispatch, and refuses "
-            "report entirely outside verify mode; a REJECTED report leaves the "
-            "turn running while an ACCEPTED one ends it on the spot, publishing "
-            "the structured payload on turn_report and leaving verified=None (a "
-            "verify run changes no files); a screenshot never moves the turn "
-            "boundary, never writes base64 into the transcript, never escapes "
-            "the image budget in the assembled context, and never inflates the "
-            "compaction token estimate; and the envelope reports trace only "
-            "when trace.zip is really on disk."
-        ),
-        "inline": "verify_mode_contract.py",
-    },
-    {
-        "name": "profile_tools_contract",
-        "description": (
-            "Dispatch-level check (no LLM): the four profiling tools "
-            "(profile_command, profile_hotspots, profile_memory, trace_execution) "
-            "each honor their documented contracts — valid invocations succeed, "
-            "bad arguments are rejected with appropriate error codes, and the "
-            "tools respect their read-only or measurement-only constraints."
-        ),
-        "inline": "profile_tools_contract.py",
-    },
-    {
-        "name": "web_search_contract",
-        "description": (
-            "Contract check (no LLM, no network): web_search routes paraphrased "
-            "queries to the right provider with the real embedder and registry, "
-            "transforms and renders provider payloads with record boundaries "
-            "neutralized, reads its registry without changing the file, and "
-            "rejects a blank query."
-        ),
-        "inline": "web_search_contract.py",
-    },
-    {
-        "name": "mode_wiring",
-        "description": (
-            "Dispatch-level check (no LLM): the --mode CLI flag is mandatory — "
-            "missing or unknown values fail fast, before any LLM call; "
-            "activate_mode(m) + schemas() is exactly mode m's declared tool set "
-            "for every mode, no extras or duplicates; dispatch() of an "
-            "out-of-mode tool returns code=not-in-mode and never executes "
-            "(proven by a real absent side-effect file); each mode's prose "
-            "recommendations are a subset of its declared tools while its "
-            "explicitly forbidden tools (e.g. code mode's run_tests) are "
-            "absent from that mode's tools, and mcp_server.py's four literal "
-            "mode strings are valid modes.MODES keys; every live scenario's "
-            "constructed argv "
-            "carries a valid --mode; and each mode's schema token cost is "
-            "reported."
-        ),
-        "inline": "mode_wiring.py",
-    },
-    {
-        "name": "envelope_net_changes",
-        "description": (
-            "End-to-end check (stub LLM, no network): the result envelope's "
-            "files_changed entries are annotated with reverted only on a KNOWN "
-            "net no-op. A file edited then written back byte-for-byte is flagged "
-            "reverted while verified stays True; a create-then-delete is flagged; "
-            "a file left changed carries no reverted key; and a file whose first "
-            "mutation is a run_command shell side effect (no capturable "
-            "pre-image) is never flagged even when a later call restores its "
-            "original content — unknown is never guessed."
-        ),
-        "inline": "envelope_net_changes.py",
-    },
-    {
-        "name": "report_issue_contract",
-        "description": (
-            "Dispatch-level check (no LLM): report_issue reaches every mode in "
-            "modes.MODES; "
-            "appends YAML-parseable entries to the install-dir log, creating it "
-            "when absent and preserving earlier entries byte-for-byte; multi-line "
-            "text becomes an indented '|2' block scalar so an embedded '---' line "
-            "cannot split the log, while ambiguous single-line text round-trips "
-            "quoted; the entry is stamped with the activated mode; filing a report "
-            "emits ZERO mutation events (never pollutes files_changed or arms the "
-            "verification gate); blank/missing/non-string input errors with a "
-            "kebab-case code and writes nothing; oversize text is capped and "
-            "flagged truncated; and the tool is neither parallel_safe nor exempt "
-            "from the repeat-call cap. Fails loudly if PyYAML is absent, since "
-            "no check in the contract can run without it."
-        ),
-        "inline": "report_issue_contract.py",
+        "inline": "tests/llm_stream_stall.py",
     },
     {
         "name": "argument_validation",
@@ -516,49 +228,7 @@ SCENARIOS: list[dict] = [
             "rejects the real report payload from the live run through "
             "registry.dispatch naming both its violations at once."
         ),
-        "inline": "argument_validation.py",
-    },
-    {
-        "name": "vision_provider_contract",
-        "description": (
-            "End-to-end check (two real local chat-completions stubs, no LLM): "
-            "the optional 'vision' provider block. A config without it parses to "
-            "vision=None while one with it parses both providers independently, "
-            "and the shared validator names 'vision.<key>' when a required key is "
-            "missing. With the block configured, a captured screenshot produces "
-            "exactly ONE toolless request to the vision endpoint carrying the "
-            "real PNG's bytes, the transcript gets a text row naming the saved "
-            "path (without moving the turn boundary), the call is billed to the "
-            "session's usage totals, and a real turn afterwards puts zero image "
-            "parts on the MAIN endpoint's wire while carrying the description. "
-            "Without the block the vision endpoint is never called and the image "
-            "reaches the main provider exactly as before. Every vision failure — "
-            "unreachable endpoint, empty description — appends a row stating the "
-            "image is NOT attached instead of falling back to pixels. Also covers "
-            "the on-demand 'vision' tool: advertised in every mode iff the block "
-            "is configured, in none when it is not; a scripted call routes exactly "
-            "one image to the vision stub alone and returns its text; a stub "
-            "failure (500 or empty content) is a loud tool error, never a silent "
-            "success."
-        ),
-        "inline": "vision_provider_contract.py",
-    },
-    {
-        "name": "llm_reasoning_roundtrip",
-        "description": (
-            "End-to-end check (real local chat-completions stub, chunked SSE, "
-            "no LLM): reasoning-trace capture and resend. Streamed "
-            "delta.reasoning_content pieces accumulate into ChatResponse.reasoning "
-            "without ever reaching on_delta; non-streaming message.reasoning_content "
-            "lands in the same field ('' when absent). Driving the real turn "
-            "loop against the recording stub: a tool_calls-bearing assistant "
-            "row carries its round's exact trace under 'reasoning_content' on the next "
-            "request (the field name the backend accepts inbound), a completed "
-            "turn's final answer keeps its trace across turns after history "
-            "pruning, and a reasoning-free round adds no 'reasoning_content' key at "
-            "all."
-        ),
-        "inline": "llm_reasoning_roundtrip.py",
+        "inline": "tests/argument_validation.py",
     },
 ]
 

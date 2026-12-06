@@ -90,13 +90,11 @@ Measurement hygiene:
   Bench sessions are identifiable by their `bench-<task>-r<rep>` session
   naming. (`evals/run.py`'s commit-gate suite still suppresses stats — that
   traffic is synthetic.)
-- Memory is always on and per-project (`.coding_agent/memory.db` inside the
-  project root; the CLI deliberately has no way to disable it). Rep isolation
-  comes from the runner, not a flag: every rep runs in a fresh temp copy of
-  the fixture, so per-project memory starts cold by construction and
-  consolidation output dies with the temp dir. Cold-start memory behavior
-  (orientation seeding, consolidation cost) is part of what the benchmark
-  measures — it is the same cost every fresh project pays.
+- The agent keeps no per-project memory: a run starts from the fixture tree
+  alone. Rep isolation comes from the runner, not a flag: every rep runs in a
+  fresh temp copy of the fixture, so nothing carries from one rep to the next
+  by construction and the cost of understanding a cold project is paid in-run,
+  on the model's own tool calls — which is part of what the benchmark measures.
 - Graders treat `.coding_agent/` as harness-owned state: the byte-identical
   tree check on research runs, the delivery pollution probes, and the
   no-collateral diff checks all exclude it.
@@ -393,7 +391,7 @@ backtick/quote-wrapped symbols and reworded phrasings; matches are
 The temp copy is git-initialized (`git init` + baseline commit, local user
 config) with `.coding_agent/` written into `.git/info/exclude`, so
 `tree_guard` diffs against the baseline see agent edits and never
-harness-owned memory state. Envelope = the single JSON object on stdout;
+harness-owned session state. Envelope = the single JSON object on stdout;
 stderr is telemetry (its silence for 15 min = zero-activity kill).
 
 ### Fixture rules

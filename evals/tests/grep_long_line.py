@@ -6,6 +6,7 @@ import tempfile
 from pathlib import Path
 
 
+# Bug reported on 2026-12-02: a hit inside a minified bundle returned the whole line, one 57k-token result that forced compaction.
 def main() -> int:
     from tools import registry
     from tools.registry import dispatch

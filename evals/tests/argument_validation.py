@@ -1,42 +1,3 @@
-"""Dispatch-level contract check for tool argument validation (no LLM).
-
-``registry.validate_arguments`` is the gate every tool call passes through, and
-until this file existed nothing exercised it. Two defects lived there from the
-day it was written and only surfaced when ``report`` became the first tool with
-four required parameters:
-
-1. the missing-parameter message joined names and types as two separate lists,
-   so two missing parameters rendered as ``'verdict', 'observations'
-   (string)(string)`` — every type detached from the name it described;
-2. the validator returned after the first *class* of problem it found, so a
-   call with an unknown key, a missing key and a wrong type was corrected one
-   class per round-trip. In a live run that cost four rejected ``report`` calls
-   and tripped the repeat-call guard before the model got there.
-
-The checks below assert the message *shape* against hardcoded expectations
-rather than anything derived from the schema under test — an expectation
-computed from the code it is checking always passes. Asserts:
-
-a. two or more missing parameters keep each name adjacent to its own type, and
-   the detached ``)(`` rendering never comes back;
-b. an unknown key, missing keys and wrong types are all reported in one
-   message, one problem per line;
-c. a caller that applies exactly the corrections the message names converges in
-   a single retry — the property the short-circuit broke;
-d. valid arguments pass, including a property with no declared type and one
-   whose declared type the validator has no mapping for;
-e. ``bool`` is still rejected for ``integer``/``number`` (it is an ``int``
-   subclass in Python) while genuinely passing for ``boolean``;
-f. an unknown key produces exactly one problem, not one per check;
-g. end to end through the real ``registry.dispatch`` on the real ``report``
-   tool: the exact payload from the live run is rejected as ``bad-arguments``
-   naming both its violations at once.
-
-Exits 0 on success, prints each ``FAIL: <reason>`` to stderr and exits 1
-otherwise. Runs with the repo root on ``sys.path`` (evals/run.py inserts it;
-running directly needs PYTHONPATH=<repo root>) and restores the active mode.
-"""
-
 from __future__ import annotations
 
 import re
@@ -47,9 +8,6 @@ from tools.result import ToolResult
 
 
 class _Fixture(Tool):
-    """A schema pinned here on purpose, so a real tool's schema drifting cannot
-    quietly change what these message-shape assertions mean."""
-
     name = 'argument_validation_fixture'
     description = 'Never registered — it lives in evals/, which discover() does not walk.'
     parameters = {
@@ -61,20 +19,18 @@ class _Fixture(Tool):
             'enabled': {'type': 'boolean'},
             'items': {'type': 'array'},
             'meta': {'type': 'object'},
-            'freeform': {},  # no declared type at all
-            'exotic': {'type': 'null'},  # a type _PY_TYPE_MAP does not carry
+            'freeform': {},
+            'exotic': {'type': 'null'},
         },
         'required': ['title', 'count', 'items', 'meta'],
     }
 
-    def run(self, **kwargs: object) -> ToolResult:  # pragma: no cover - never dispatched
+    def run(self, **kwargs: object) -> ToolResult:  # pragma: no cover
         raise AssertionError('the fixture tool must never be executed')
 
 
 FIXTURE = _Fixture()
 
-# Known-good values for every fixture property, used to correct a rejected call.
-# Hardcoded rather than generated from the schema.
 _GOOD: dict[str, object] = {
     'title': 'a title',
     'count': 3,
@@ -93,11 +49,6 @@ def _validate(arguments: dict) -> str | None:
     return validate_arguments(FIXTURE, arguments)
 
 
-# ---------------------------------------------------------------------------
-# a. each missing name carries its own type
-# ---------------------------------------------------------------------------
-
-
 def check_missing_name_type_pairing() -> list[str]:
     failures: list[str] = []
 
@@ -109,19 +60,16 @@ def check_missing_name_type_pairing() -> list[str]:
     if message != expected:
         failures.append(f"four missing params: expected {expected!r}, got {message!r}")
 
-    # The specific regression: names joined, then types joined separately.
     if message and ')(' in message:
         failures.append(
             f"missing-params message has adjacent type groups — types are detached "
             f"from their names again: {message!r}"
         )
 
-    # Every declared name must be immediately followed by its own type.
     for name, jtype in (('title', 'string'), ('count', 'integer'), ('items', 'array')):
         if f"'{name}' ({jtype})" not in (message or ''):
             failures.append(f"missing-params message does not pair {name!r} with ({jtype}): {message!r}")
 
-    # A single missing parameter must read the same way.
     one = _validate({'title': 'x', 'count': 1, 'items': []})
     if one != "missing required parameter(s) 'meta' (object)":
         failures.append(f"single missing param: got {one!r}")
@@ -129,15 +77,9 @@ def check_missing_name_type_pairing() -> list[str]:
     return failures
 
 
-# ---------------------------------------------------------------------------
-# b. all three problem classes in one message
-# ---------------------------------------------------------------------------
-
-
 def check_all_classes_reported() -> list[str]:
     failures: list[str] = []
 
-    # unknown 'bogus'; missing 'items'/'meta'; wrong types on 'title' and 'count'
     message = _validate({'bogus': 1, 'title': 5, 'count': 'three'})
     if message is None:
         failures.append('a payload with four violations validated clean')
@@ -162,18 +104,7 @@ def check_all_classes_reported() -> list[str]:
     return failures
 
 
-# ---------------------------------------------------------------------------
-# c. one corrected retry clears every violation
-# ---------------------------------------------------------------------------
-
-
 def _correct(arguments: dict, message: str) -> dict:
-    """Apply exactly the corrections *message* names — nothing more.
-
-    This models the caller the validator is written for: it can only fix what
-    it was told about, so the number of round-trips is a direct measure of how
-    much the validator reports per call.
-    """
     fixed = dict(arguments)
     for line in message.splitlines():
         if line.startswith('unknown parameter(s)'):
@@ -219,11 +150,6 @@ def check_converges_in_one_retry() -> list[str]:
     return failures
 
 
-# ---------------------------------------------------------------------------
-# d. valid arguments pass
-# ---------------------------------------------------------------------------
-
-
 def check_valid_passes() -> list[str]:
     failures: list[str] = []
 
@@ -241,13 +167,7 @@ def check_valid_passes() -> list[str]:
     return failures
 
 
-# ---------------------------------------------------------------------------
-# e. bool is not an integer
-# ---------------------------------------------------------------------------
-
-
 def check_bool_is_not_a_number() -> list[str]:
-    """``isinstance(True, int)`` is True in Python, so this guard is load-bearing."""
     failures: list[str] = []
     base = {'title': 'x', 'count': 1, 'items': [], 'meta': {}}
 
@@ -263,11 +183,6 @@ def check_bool_is_not_a_number() -> list[str]:
         failures.append('an int was accepted for a boolean property')
 
     return failures
-
-
-# ---------------------------------------------------------------------------
-# f. an unknown key is reported once
-# ---------------------------------------------------------------------------
 
 
 def check_unknown_reported_once() -> list[str]:
@@ -290,20 +205,12 @@ def check_unknown_reported_once() -> list[str]:
     return failures
 
 
-# ---------------------------------------------------------------------------
-# g. end to end through the real dispatcher, on the tool that exposed this
-# ---------------------------------------------------------------------------
-
-
 def check_dispatch_on_report() -> list[str]:
-    """The literal payload from the live run, through the production path."""
     from tools import registry
 
     failures: list[str] = []
     registry.activate_mode('verify')
 
-    # What the model actually sent: observations absent, and plan serialised as
-    # a string rather than an array. The old validator named only the first.
     result = registry.dispatch(
         'report',
         {'verdict': 'fail', 'plan': 'I planned to check the reset page', 'assertions': []},
@@ -338,6 +245,7 @@ CHECKS = (
 )
 
 
+# Bug reported on 2026-08-01: validate_arguments reported only the first class of violation with detached names and types, so a live run burned four rejected report calls.
 def main() -> int:
     from tools import registry
 
@@ -348,7 +256,7 @@ def main() -> int:
         for label, check in CHECKS:
             try:
                 failures.extend(f"[{label}] {f}" for f in check())
-            except Exception as exc:  # pragma: no cover - unexpected
+            except Exception as exc:  # pragma: no cover
                 failures.append(f"[{label}] unexpected error: {type(exc).__name__}: {exc}")
     finally:
         if saved_mode is not None:

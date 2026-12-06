@@ -1,6 +1,6 @@
 # Frank
 
-An LLM-powered coding agent that acts as a headless IDE. It connects an LLM to a project through real tooling — LSP code intelligence, DAP debugging, sandboxed file operations, terminal access, test runners, profilers, a real browser, web search, and per-project long-term memory.
+An LLM-powered coding agent that acts as a headless IDE. It connects an LLM to a project through real tooling — LSP code intelligence, DAP debugging, sandboxed file operations, terminal access, test runners, profilers, a real browser, and web search.
 
 Frank is designed as a **companion to an orchestrator agent** — the orchestrator (Claude, opencode, GPT, or any MCP-compatible host) handles planning, sequencing, and user interaction. It delegates the deep code work to Frank via five mode-scoped tools: `research` (read-only), `code` (implement), `qa` (run tests and debug), `performance_debug` (measure), and `verify` (drive a real browser and return an evidence-backed verdict). Each tool invocation spins up a one-shot agent run against the target project.
 
@@ -18,7 +18,7 @@ Python 3.10+ is required. Dependencies are managed with [uv](https://docs.astral
 uv sync
 ```
 
-This creates a `.venv` and installs the pinned dependencies from the committed `uv.lock`: `requests`, `mcp`, `psutil` and `playwright` for the agent itself; `onnxruntime`, `onnx`, `numpy`, `transformers`, `huggingface-hub` and `sqlite-vec` for local embeddings (semantic memory recall and `web_search` provider routing); `ddgs` for the `web_search` DuckDuckGo fallback; plus the `dev` group (`pyyaml`) that the evaluation harness needs to parse tool output back. Run the agent with `uv run python main.py --mode <mode>`, or activate `.venv` and run `python main.py --mode <mode>` directly — see [Run directly from the CLI](#3b-run-directly-from-the-cli) for the available modes.
+This creates a `.venv` and installs the pinned dependencies from the committed `uv.lock`: `requests`, `mcp`, `psutil` and `playwright` for the agent itself; `onnxruntime`, `onnx`, `numpy`, `transformers`, `huggingface-hub` and `sqlite-vec` for the local embeddings that `web_search` uses to route a query to the right providers; `ddgs` for the `web_search` DuckDuckGo fallback. Run the agent with `uv run python main.py --mode <mode>`, or activate `.venv` and run `python main.py --mode <mode>` directly — see [Run directly from the CLI](#3b-run-directly-from-the-cli) for the available modes.
 
 `verify` mode additionally needs a Chromium build. Install it once into the repo's own `.browsers/` directory (where the browser session looks for it, rather than the user-global Playwright cache):
 
@@ -28,7 +28,7 @@ uv run python scripts/install_browsers.py
 
 Every other mode runs without it.
 
-The first embedding call downloads the `Alibaba-NLP/gte-modernbert-base` ONNX model (about 600 MB) to `~/.cache/coding_agent/models/`; set `CODING_AGENT_EMBED_MODEL` to an existing `model.onnx` to skip the download.
+The first `web_search` that needs provider routing downloads the `Alibaba-NLP/gte-modernbert-base` ONNX model (about 600 MB) to `~/.cache/coding_agent/models/`; set `CODING_AGENT_EMBED_MODEL` to an existing `model.onnx` to skip the download. If the model can't load, `web_search` skips routing and uses its fallback providers.
 
 Optional packages (the agent degrades gracefully without each one):
 
@@ -137,7 +137,7 @@ Frank treats every IDE operation as an LLM-driveable tool. Every launch declares
 
 **Tool categories:**
 - **Navigation**: `find_symbol` (name search, plus `action=` for definition / references / implementations / type_definition / hover), `call_hierarchy`, `document_symbols`
-- **Editing**: `write_file` (create/new or full overwrite), `edit_file` (targeted search/replace), `delete_file`
+- **Editing**: `write_file` (create/new or full overwrite), `edit_file` (batched targeted search/replace edits), `delete_file`
 - **Terminal**: `run_command`, `read_output`, `stop_process`
 - **Testing**: `run_tests`, `verify_scratch`
 - **Debugging** (DAP): `set_breakpoint`, `debug_start`, `debug_control`, `debug_inspect`, `debug_stop`
@@ -147,7 +147,7 @@ Frank treats every IDE operation as an LLM-driveable tool. Every launch declares
 - **Search**: `grep` (ripgrep regex), `find_files`, `list_files`
 - **Harness feedback**: `report_issue` (log a tool or harness failure for the maintainer)
 
-**Per-project memory** lives in `<project>/.coding_agent/memory.db` — a SQLite store with vector search (sqlite-vec) and full-text search (FTS5). It records knowledge atoms (facts anchored to code with content hashes for staleness detection), plus a typed graph of decisions, rules, specs, and pivots. The harness fills it automatically: an orientation brief before a task and a consolidation pass after it. A local `gte-modernbert-base` ONNX model provides embeddings offline; if it can't load, recall degrades to FTS-only.
+**No per-project memory.** Frank is stateless across runs by design: it is called by an orchestrator that owns its own memory, so the agent keeps no knowledge store, runs no orientation pass before a task, and consolidates nothing afterwards. Each run starts from the code on disk plus what the mode's tools can read.
 
 **Session transcripts** are full-fidelity JSON arrays of native OpenAI messages, stored under `<project>/.coding_agent/sessions/`. An advisory lock prevents concurrent writes to the same transcript. Sessions can be resumed with `--session <id>`.
 
@@ -187,7 +187,7 @@ See `.env.example` for all supported variables. The key ones:
 - `CODING_AGENT_PY_BIN` — override the Python interpreter used by the profiling tools
 - `CODING_AGENT_NODE_BIN` — override the Node.js interpreter used by the profiling tools
 - `CODING_AGENT_PHP_BIN` — override the PHP interpreter used by the profiling tools
-- `CODING_AGENT_EMBED_MODEL` — override the default local embedding model path
+- `CODING_AGENT_EMBED_MODEL` — override the local embedding model path used by `web_search` provider routing
 - `CODING_AGENT_LSP_TRACE=1` — trace LSP protocol messages to stderr
 - `CODING_AGENT_DAP_TRACE=1` — trace DAP protocol messages to stderr
 
@@ -215,8 +215,7 @@ stats.py            Per-session usage telemetry
 tools/              One file per tool (auto-discovered via registry.py)
 lsp/                LSP client + manager (language servers)
 dap/                DAP client + manager (debug adapters)
-runtime/            Process runner, test runner, web fetch, browser session
-memory/             Per-project memory (atoms, graph, recall, consolidation)
+runtime/            Process runner, test runner, web fetch, browser session, web search
 samples/            Sample projects for testing (Python, JS, PHP)
 evals/              Evaluation harness and scenarios
 ```
