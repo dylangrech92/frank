@@ -5,7 +5,7 @@ from tools.result import ToolResult
 from turn.state import _TurnState
 
 
-_VERIFICATION_TOOLS = frozenset({"run_command", "run_tests", "verify_scratch"})
+_VERIFICATION_TOOLS = frozenset({"run_command", "run_tests"})
 _PROFILING_TOOLS = frozenset({"profile_command", "profile_hotspots", "profile_memory", "trace_execution"})
 _BROWSER_OBSERVE_TOOLS = frozenset({
     "report",

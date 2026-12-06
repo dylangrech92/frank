@@ -149,7 +149,7 @@ evals/bench/
 Fixture `queueworks/` (~1.5k LOC): a job-queue library with workers, retry
 policy, and a persistent store. Prompt = a user-style bug report with a repro
 command. `code` mode is the evidenced choice: `qa` has no edit tools
-(`modes.py`), while `code` carries editors + `run_command` + `verify_scratch`.
+(`modes.py`), while `code` carries editors + `run_command`.
 
 - **T1 crash:** clear traceback, single-site fix.
 - **T2 wrong output, action at a distance:** the cause (an in-place mutation

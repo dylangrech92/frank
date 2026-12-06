@@ -137,10 +137,10 @@ Frank treats every IDE operation as an LLM-driveable tool. Every launch declares
 
 **Tool categories:**
 - **Navigation**: `find_symbol` (name search, plus `action=` for definition / references / implementations / type_definition / hover), `call_hierarchy`, `document_symbols`
-- **Reading**: `read_file` (at most 5,000 characters per call; larger files are read by line range)
+- **Reading**: `read_file` (at most 5,000 characters per call; larger files are read by line range). In a mode that edits, the first read of a file opens it in its language server and states how many errors it already has, so the errors reported after an edit are only the ones the edit caused
 - **Editing**: `write_file` (create/new or full overwrite), `edit_file` (batched targeted search/replace edits that keep the file's line endings), `delete_file`
 - **Terminal**: `run_command`, `read_output`, `stop_process`
-- **Testing**: `run_tests`, `verify_scratch`
+- **Testing**: `run_tests`
 - **Debugging** (DAP): `set_breakpoint`, `debug_start`, `debug_control`, `debug_inspect`, `debug_stop`
 - **Profiling**: `profile_command`, `profile_hotspots`, `profile_memory`, `trace_execution`
 - **Browser** (Playwright, `verify` mode): `navigate`, `snapshot`, `click`, `fill`, `press`, `hover_element`, `select_option`, `scroll`, `wait_for`, `screenshot`, `console_logs`, `network_requests`, `http_request`, `handle_dialog`, `report`

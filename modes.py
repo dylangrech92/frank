@@ -66,19 +66,18 @@ Tools to use:
   call's edits list; write_file for new or fully rewritten files, delete_file
   to remove one.
 - run_command for builds, type checks, scripts and git.
-- verify_scratch to confirm the finished change works, with a throwaway
-  snippet that runs outside the project tree.
 
 Lint and LSP diagnostics are attached to the result of each edit. Resolve every
 diagnostic your edits introduce.
 
 Constraints:
 - Never add verification or repro code to a production file, or repurpose its
-  `if __name__ == "__main__"` block.
+  `if __name__ == "__main__"` block; run a throwaway check through run_command
+  (for example `python - <<'EOF'`) instead.
 - No scope creep and no unrelated refactors.
 
 Return a file-change list: every file you changed with a one-line "what changed
-and why", and the final diagnostics status.
+and why".
 [end: MODE]\
 """
 
@@ -89,9 +88,8 @@ Verify code correctness by running tests and debugging failures.  This is
 observe-and-report.
 
 Tools to use:
-- run_tests for the suite with per-test results; run_command for builds,
-  type checks and scripts; verify_scratch for throwaway snippets outside the
-  project tree.
+- run_tests for the suite with per-test results; run_command for builds, type
+  checks, scripts and throwaway snippets.
 - When a failure's cause is not obvious from its output, the DAP debugger:
   set_breakpoint, debug_start, debug_control, debug_inspect, debug_stop.
 
@@ -210,7 +208,6 @@ MODES: dict[str, Mode] = {
             "run_command",
             "read_output",
             "stop_process",
-            "verify_scratch",
         ),
     ),
     "qa": Mode(
@@ -225,7 +222,6 @@ MODES: dict[str, Mode] = {
             "run_command",
             "read_output",
             "stop_process",
-            "verify_scratch",
             "set_breakpoint",
             "clear_breakpoint",
             "debug_start",

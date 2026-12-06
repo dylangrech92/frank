@@ -1,13 +1,77 @@
 from __future__ import annotations
 
+import sys
+import threading
 from pathlib import Path
 from typing import Any
 
+from tools import registry
 from tools.base import Tool
 from tools.result import ToolResult
 from tools._read_registry import record_read
 
 _MAX_CHARS = 5_000
+_PUBLISH_DEADLINE = 5.0
+_COUNT_TAIL = (
+    " They are re-measured automatically after your edits, and you'll be told "
+    'if your changes affect this count.'
+)
+
+_opened: set[str] = set()
+_opened_lock = threading.Lock()
+
+
+def _opened_for_lsp(key: str) -> bool:
+    with _opened_lock:
+        if key in _opened:
+            return False
+        _opened.add(key)
+        return True
+
+
+def _error_note(raw_path: str, resolved: Path) -> str | None:
+    key = str(resolved)
+    if not registry.is_loaded('edit_file') or not _opened_for_lsp(key):
+        return None
+
+    try:
+        import main as main_module
+        from diagnostics import STORE
+        from lsp.manager import path_to_uri
+
+        manager = main_module.MANAGER
+        if manager is None:
+            return None
+        language = manager.language_for_path(key)
+        if language is None:
+            return None
+        uri = path_to_uri(key)
+        baseline = STORE.snapshot_counts([uri])
+        manager.get_client(language)
+        manager.ensure_document_open(key)
+        if not STORE.wait_for_publish([uri], baseline, _PUBLISH_DEADLINE):
+            return None
+        errors = sum(
+            1 for published, diag in STORE.full() if published == uri and diag.get('severity') == 1
+        )
+    except Exception as exc:
+        print(f'read_file: error count for {raw_path} unavailable: {type(exc).__name__}({exc!r})', file=sys.stderr)
+        return None
+
+    if errors == 0:
+        head = f'{raw_path} currently has no errors.'
+    elif errors == 1:
+        head = f'{raw_path} currently has 1 error.'
+    else:
+        head = f'{raw_path} currently has {errors} errors.'
+    return head + _COUNT_TAIL
+
+
+def _success(raw_path: str, resolved: Path, body: str, **meta: object) -> ToolResult:
+    note = _error_note(raw_path, resolved)
+    if note is not None:
+        body = f'{body}\n{note}'
+    return ToolResult.ok(body, **meta)
 
 
 def _number_lines(lines: list[str], first_lineno: int) -> str:
@@ -78,7 +142,9 @@ class ReadFile(Tool):
             file_lines = content.splitlines()
             lines_count = len(file_lines)
             record_read(resolved)
-            return ToolResult.ok(_number_lines(file_lines, 1), total_lines=lines_count)
+            return _success(
+                raw_path, resolved, _number_lines(file_lines, 1), total_lines=lines_count
+            )
 
         if start_line is not None and end_line is not None:
             if (
@@ -144,6 +210,10 @@ class ReadFile(Tool):
                     hint='Use find_symbol to locate the symbol, then read_file with a narrower start_line/end_line range.',
                 )
         record_read(resolved)
-        return ToolResult.ok(
-            _number_lines(sliced, start_line), total_lines=total_lines, returned_lines=len(sliced)
+        return _success(
+            raw_path,
+            resolved,
+            _number_lines(sliced, start_line),
+            total_lines=total_lines,
+            returned_lines=len(sliced),
         )
