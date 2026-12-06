@@ -45,6 +45,27 @@ def _drop_repeats(diagnostics: list[dict]) -> list[dict]:
     return kept
 
 
+def _is_syntax_error(diag: dict) -> bool:
+    code = diag.get("code")
+    source = diag.get("source")
+    return diag.get("severity") in (1, None) and (
+        (source == "Pyright" and code is None)
+        or (source == "typescript" and isinstance(code, int) and 1000 <= code < 2000)
+        or code in ("syntax-error", "P1001")
+        or (isinstance(code, str) and code.startswith("css-"))
+    )
+
+
+def _start(diag: dict) -> tuple[int, int]:
+    start = diag.get("range", {}).get("start", {})
+    return int(start.get("line", 0)), int(start.get("character", 0))
+
+
+def _first_syntax_error_only(diagnostics: list[dict]) -> list[dict]:
+    syntax = [diag for diag in diagnostics if _is_syntax_error(diag)]
+    return [min(syntax, key=_start)] if syntax else diagnostics
+
+
 def is_deprecated(diagnostic: dict) -> bool:
     return _TAG_DEPRECATED in (diagnostic.get("tags") or [])
 
@@ -128,7 +149,7 @@ class DiagnosticsStore:
             seen_files: set[str] = set()
 
             for uri, diags in self._diags.items():
-                for diag in diags:
+                for diag in _first_syntax_error_only(diags):
                     key = _issue_key(uri, diag)
                     if key is None or remaining[key] <= 0:
                         continue
@@ -173,9 +194,13 @@ class DiagnosticsStore:
             for diag in self._diags.get(uri, []):
                 if diag.get("severity") not in (1, 2, None):
                     continue
-                start = diag.get("range", {}).get("start", {})
-                positions.add((int(start.get("line", 0)) + 1, int(start.get("character", 0)) + 1))
+                line, character = _start(diag)
+                positions.add((line + 1, character + 1))
             return positions
+
+    def fails_to_parse(self, uri: str) -> bool:
+        with self.condition:
+            return any(_is_syntax_error(diag) for diag in self._diags.get(uri, []))
 
     def full(self, file_filter: str | None = None) -> list[tuple[str, dict]]:
         result: list[tuple[str, dict]] = []
@@ -189,7 +214,7 @@ class DiagnosticsStore:
                 except Exception:  # noqa: E722
                     continue
 
-            for diag in diags:
+            for diag in _first_syntax_error_only(diags):
                 result.append((uri, diag))
 
         result.sort(

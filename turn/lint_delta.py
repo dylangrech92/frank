@@ -46,7 +46,7 @@ def _lint_pre_snapshot(call: ToolCall, project_root: str):
         return None
 
 
-def _reported_by_language_server(resolved_path: str, events: list[dict]) -> set[tuple[int, int]]:
+def _reported_by_language_server(resolved_path: str, events: list[dict]) -> tuple[set[tuple[int, int]], bool]:
     try:
         from diagnostics import STORE
         from lsp.manager import path_to_uri
@@ -55,13 +55,13 @@ def _reported_by_language_server(resolved_path: str, events: list[dict]) -> set[
         manager = main_module.MANAGER
         uri = path_to_uri(resolved_path)
         if manager is None or uri not in getattr(manager, "_open_docs", {}):
-            return set()
+            return set(), False
         baseline = next((e.get("baseline", 0) for e in events if e.get("uri") == uri), None)
         if baseline is not None:
             STORE.wait_for_publish([uri], {uri: baseline}, 2.0)
-        return STORE.problem_positions(uri)
+        return STORE.problem_positions(uri), STORE.fails_to_parse(uri)
     except Exception:
-        return set()
+        return set(), False
 
 
 def _lint_delta_suffix(pre_issues, call: ToolCall, project_root: str, events: list[dict]) -> str:
@@ -82,9 +82,9 @@ def _lint_delta_suffix(pre_issues, call: ToolCall, project_root: str, events: li
             if (i.path, i.line, i.col, i.rule, i.message) not in pre_keys
         ]
         if new_issues:
-            reported = _reported_by_language_server(resolved_path, events)
+            reported, unparsable = _reported_by_language_server(resolved_path, events)
             reported_lines = {line for line, _ in reported}
-            new_issues = [
+            new_issues = [] if unparsable else [
                 i for i in new_issues
                 if (i.line, i.col) not in reported and not (i.col == 0 and i.line in reported_lines)
             ]
