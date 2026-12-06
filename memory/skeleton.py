@@ -1,20 +1,3 @@
-"""memory/skeleton.py — S-DERIVED project skeleton (D3 / M3 of the memory redesign).
-
-Deterministic, zero-LLM "where things live" map: a gitignore-aware file listing
-personalised to a task, plus the top-ranked symbols per most task-relevant file.
-Rebuilt fresh from source on every call (mtime-cached so re-rendering within a
-session is cheap) rather than persisted as memory — structural facts go stale
-silently, so they are *derived*, never remembered.
-
-Ranking is deliberately v1-simple: a task-personalised token-overlap sort over
-file paths and symbol names.
-
-Never calls an LLM or embedder. Degrades loudly (stderr) instead of silently
-when the LSP layer is unavailable or a warm server hasn't been spawned for a
-language, falling back to a local AST (Python) or regex (other languages)
-symbol extractor — the skeleton itself is never silently empty.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -35,15 +18,11 @@ except Exception:  # pragma: no cover - the lsp package should always import cle
     flatten_symbols = None
 
 
-# ---------------------------------------------------------------------------
-# Tunables
-# ---------------------------------------------------------------------------
-
-CANDIDATE_WINDOW = 40        # top files (by cheap path score) considered for symbol extraction
-FILES_WITH_SYMBOLS = 15      # how many ranked files get a symbol breakdown in the output
-SYMBOLS_PER_FILE = 8         # symbols shown per file, matched-first
-LSP_TIMEOUT = 1.5            # seconds; only ever queries an ALREADY-RUNNING server (spawn=False)
-CHARS_PER_TOKEN_PROXY = 3.2  # conservative chars/token used only for the greedy fit loop
+CANDIDATE_WINDOW = 40
+FILES_WITH_SYMBOLS = 15
+SYMBOLS_PER_FILE = 8
+LSP_TIMEOUT = 1.5
+CHARS_PER_TOKEN_PROXY = 3.2
 
 _KIND_PRIORITY = {
     'class': 0, 'struct': 0, 'enum': 0, 'interface': 0,
@@ -62,17 +41,12 @@ _STOPWORDS = frozenset({
 })
 
 
-# ---------------------------------------------------------------------------
-# Tokenisation (shared by task text, file paths, and symbol names)
-# ---------------------------------------------------------------------------
-
 _CAMEL_BOUNDARY_1 = re.compile(r'(?<=[a-z0-9])(?=[A-Z])')
 _CAMEL_BOUNDARY_2 = re.compile(r'(?<=[A-Z])(?=[A-Z][a-z])')
 _NON_ALNUM = re.compile(r'[^a-zA-Z0-9]+')
 
 
 def _split_identifier(text: str) -> list[str]:
-    """Split *text* into lowercase fragments across camelCase/snake_case/kebab-case/paths."""
     step = _CAMEL_BOUNDARY_1.sub(' ', text)
     step = _CAMEL_BOUNDARY_2.sub(' ', step)
     step = _NON_ALNUM.sub(' ', step)
@@ -80,20 +54,14 @@ def _split_identifier(text: str) -> list[str]:
 
 
 def _tokenize(text: str, *, min_len: int = 2) -> set[str]:
-    """Tokenise *text* for relevance scoring, dropping stopwords and 1-char fragments."""
     return {t for t in _split_identifier(text) if len(t) >= min_len and t not in _STOPWORDS}
 
 
 def _estimate_tokens(text: str) -> int:
-    """Approximate token count: tiktoken (cl100k_base) when importable, else chars/4.
-
-    Mirrors the estimator in ``compaction.py`` without importing it (that module
-    pulls in ``session``/``llm`` — heavier than this module should depend on).
-    """
     if not text:
         return 0
     try:
-        import tiktoken  # local import: optional dependency, keep module import cheap
+        import tiktoken
 
         enc = tiktoken.get_encoding('cl100k_base')
         return len(enc.encode(text))
@@ -101,25 +69,12 @@ def _estimate_tokens(text: str) -> int:
         return max(1, len(text) // 4)
 
 
-# ---------------------------------------------------------------------------
-# mtime-cached project walk (gitignore-aware; reuses tools.list_files' filter)
-# ---------------------------------------------------------------------------
-
 _CACHE_LOCK = threading.Lock()
-_TREE_CACHE: dict[str, tuple[tuple, list[str]]] = {}          # root -> (signature, files)
-_SYMBOL_CACHE: dict[str, tuple[float, list[dict], str]] = {}  # abs path -> (mtime, symbols, source)
+_TREE_CACHE: dict[str, tuple[tuple, list[str]]] = {}
+_SYMBOL_CACHE: dict[str, tuple[float, list[dict], str]] = {}
 
 
 def _tree_signature(root: Path, patterns: list[str]) -> tuple:
-    """A cheap (non-recursive) change signature for *root*.
-
-    Combines the root directory's own mtime with the ``(name, mtime)`` of each
-    direct, non-ignored child. Catches files/dirs added, removed, or renamed at
-    the root or immediately under it; it will not notice a content edit nested
-    several levels deep with no directory-entry change at those two levels —
-    an accepted simplification per D3 ("keep it simple and correct"): a stale
-    hit just means the next call re-walks, which is itself only milliseconds.
-    """
     try:
         root_mtime = root.stat().st_mtime
     except OSError:
@@ -141,12 +96,6 @@ def _tree_signature(root: Path, patterns: list[str]) -> tuple:
 
 
 def _walk_project(root: Path, patterns: list[str]) -> list[str]:
-    """Gitignore-aware recursive file walk, reusing ``tools.list_files``' filter rules.
-
-    Returns:
-        Relative (posix-style) file paths only — directories are not listed —
-        sorted directories-first then by name within each directory level.
-    """
     files: list[str] = []
 
     def _recurse(dir_path: Path) -> None:
@@ -167,11 +116,6 @@ def _walk_project(root: Path, patterns: list[str]) -> list[str]:
 
 
 def _cached_walk(root: Path) -> list[str]:
-    """Return the gitignore-aware file list for *root*, mtime-cached.
-
-    A cache hit costs one ``stat`` on the root plus one per immediate child; a
-    miss re-walks the whole tree (still fast — see module docstring).
-    """
     key = str(root)
     patterns = _load_gitignore_patterns(root)
     signature = _tree_signature(root, patterns)
@@ -187,20 +131,7 @@ def _cached_walk(root: Path) -> list[str]:
     return files
 
 
-# ---------------------------------------------------------------------------
-# Symbol extraction: warm-LSP first, loud fallback to static analysis
-# ---------------------------------------------------------------------------
-
-
 def _check_lsp_manager() -> Any | None:
-    """Return the running agent process's ``LSPManager``, or ``None`` when absent.
-
-    Mirrors the ``import main as main_module`` seam already used by
-    ``tools/find_symbol.py`` and ``tools/document_symbols.py`` — when this
-    module runs inside the live agent process, ``main.MANAGER`` is the shared,
-    already-prewarmed manager; in a standalone script (like this slice's
-    live-test) or before startup, it is ``None`` and callers fall back.
-    """
     try:
         import main as main_module  # pylint: disable=import-outside-toplevel
     except Exception:
@@ -209,20 +140,15 @@ def _check_lsp_manager() -> Any | None:
 
 
 def _lsp_symbols(abs_path: Path, language: str, manager: Any) -> list[dict] | None:
-    """Query an ALREADY-RUNNING language server for *abs_path*'s outline.
-
-    Never spawns a server (``spawn=False``) — spawning costs seconds and would
-    defeat the "cheap on every task" requirement. Returns ``None`` (not an
-    empty list) whenever no warm server is available or the request fails, so
-    callers can tell "no symbols" apart from "couldn't ask" and fall back.
-    """
     if flatten_symbols is None or path_to_uri is None:
         return None
 
     try:
         client = manager.get_client(language, spawn=False)
     except Exception:
-        return None  # no warm server for this language yet — normal, not logged per-file
+        return None
+    if not client.ready:
+        return None
 
     try:
         manager.ensure_document_open(str(abs_path))
@@ -246,11 +172,6 @@ def _lsp_symbols(abs_path: Path, language: str, manager: Any) -> list[dict] | No
 
 
 def _python_symbols(source: str, rel_path: str) -> list[dict]:
-    """Top-level classes/functions plus one level of class methods, via ``ast``.
-
-    Deliberately shallow (no nested-function descent) — this is an outline for
-    orientation, not a full call graph.
-    """
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError) as exc:
@@ -270,10 +191,6 @@ def _python_symbols(source: str, rel_path: str) -> list[dict]:
     return out
 
 
-# Conservative class/top-level-function declaration patterns for non-Python
-# languages when no warm language server is available. Narrow on purpose (no
-# generic brace-heuristic method detection) to avoid false positives — a known
-# v1 gap versus the LSP path, which returns a fully accurate outline.
 _GENERIC_DEF_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r'^\s*(?:export\s+)?(?:default\s+)?class\s+([A-Za-z_$][\w$]*)'), 'class'),
     (re.compile(r'^\s*(?:export\s+)?(?:async\s+)?function\s*\*?\s+([A-Za-z_$][\w$]*)'), 'function'),
@@ -282,8 +199,26 @@ _GENERIC_DEF_PATTERNS: list[tuple[re.Pattern, str]] = [
 ]
 
 
+_RUST_ITEM = r'^(\s*)(?:pub(?:\([^)]*\))?\s+)?(?:(?:const|async|unsafe|default)\s+|extern\s+"[^"]*"\s+)*'
+
+_RUST_DEF_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(_RUST_ITEM + r'fn\s+([A-Za-z_]\w*)'), 'function'),
+    (re.compile(_RUST_ITEM + r'struct\s+([A-Za-z_]\w*)'), 'struct'),
+    (re.compile(_RUST_ITEM + r'enum\s+([A-Za-z_]\w*)'), 'enum'),
+    (re.compile(_RUST_ITEM + r'trait\s+([A-Za-z_]\w*)'), 'trait'),
+    (
+        re.compile(
+            r'^(\s*)(?:unsafe\s+)?impl(?:\s*<[^>]*(?:<[^>]*>[^>]*)*>)?\s+'
+            r'(?:[\w:]+(?:<[^{]*?>)?\s+for\s+)?([A-Za-z_][\w:]*)'
+        ),
+        'impl',
+    ),
+]
+
+_RUST_TEST_MODULE = re.compile(r'^#\[cfg\(test\)\]')
+
+
 def _regex_symbols(source: str) -> list[dict]:
-    """Line-scan fallback symbol extractor for non-Python files (see module note)."""
     out: list[dict] = []
     for i, line in enumerate(source.splitlines()):
         for pattern, kind in _GENERIC_DEF_PATTERNS:
@@ -294,13 +229,20 @@ def _regex_symbols(source: str) -> list[dict]:
     return out
 
 
-def _extract_symbols(root: Path, rel_path: str, manager: Any | None) -> tuple[list[dict], str]:
-    """Return ``(symbols, source)`` for *rel_path*, mtime-cached per file.
+def _rust_symbols(source: str) -> list[dict]:
+    out: list[dict] = []
+    for i, line in enumerate(source.splitlines()):
+        if _RUST_TEST_MODULE.match(line):
+            break
+        for pattern, kind in _RUST_DEF_PATTERNS:
+            m = pattern.match(line)
+            if m:
+                out.append({'name': m.group(2), 'kind': kind, 'line': i, 'depth': 1 if m.group(1) else 0})
+                break
+    return out
 
-    *source* is one of ``'lsp' | 'ast' | 'regex' | 'none'``. LSP is tried first
-    (only against an already-warm server); any miss or failure falls back to a
-    local static extractor rather than leaving the file symbol-less silently.
-    """
+
+def _extract_symbols(root: Path, rel_path: str, manager: Any | None) -> tuple[list[dict], str]:
     abs_path = root / rel_path
     try:
         mtime = abs_path.stat().st_mtime
@@ -334,6 +276,8 @@ def _extract_symbols(root: Path, rel_path: str, manager: Any | None) -> tuple[li
         if text is not None:
             if suffix == '.py':
                 symbols, source = _python_symbols(text, rel_path), 'ast'
+            elif suffix == '.rs':
+                symbols, source = _rust_symbols(text), 'regex'
             else:
                 symbols, source = _regex_symbols(text), 'regex'
 
@@ -343,24 +287,11 @@ def _extract_symbols(root: Path, rel_path: str, manager: Any | None) -> tuple[li
     return symbols, source
 
 
-# ---------------------------------------------------------------------------
-# Ranking: v1 task-personalised token overlap (NOT PageRank — see module docstring)
-# ---------------------------------------------------------------------------
-
-
 _TEST_DIR_NAMES = frozenset({'test', 'tests', '__tests__', 'spec', 'specs'})
-_TEST_PATH_PENALTY = 0.5  # de-prioritise (not exclude) test files vs. same-scoring implementation
+_TEST_PATH_PENALTY = 0.5
 
 
 def _is_test_path(rel_path: str) -> bool:
-    """Heuristic: does *rel_path* look like a test file (dir name or filename convention)?
-
-    Test files often repeat task keywords more densely than the implementation
-    they exercise (descriptive test names), which would otherwise out-rank the
-    file a "senior who knows this codebase" would actually reach for first.
-    This only de-weights tests (see ``_TEST_PATH_PENALTY``); it never excludes
-    them — a task that is itself about tests still surfaces them.
-    """
     p = Path(rel_path)
     if any(part.lower() in _TEST_DIR_NAMES for part in p.parts[:-1]):
         return True
@@ -372,7 +303,6 @@ def _is_test_path(rel_path: str) -> bool:
 
 
 def _path_score(rel_path: str, task_tokens: set[str]) -> float:
-    """Score *rel_path* by task-token overlap: filename weighs 3x, directory 1x."""
     if not task_tokens:
         return 0.0
     p = Path(rel_path)
@@ -382,7 +312,6 @@ def _path_score(rel_path: str, task_tokens: set[str]) -> float:
 
 
 def _rank_symbols(symbols: list[dict], task_tokens: set[str]) -> list[dict]:
-    """Order *symbols*: task-token matches first, then class/function before method."""
     def keyfn(sym: dict) -> tuple:
         unmatched = 0 if (task_tokens & _tokenize(sym.get('name', ''))) else 1
         return (unmatched, _KIND_PRIORITY.get(sym.get('kind', ''), 3), sym.get('line', 0))
@@ -394,11 +323,6 @@ def _matched_symbol_count(symbols: list[dict], task_tokens: set[str]) -> int:
     return sum(1 for s in symbols if task_tokens & _tokenize(s.get('name', '')))
 
 
-# ---------------------------------------------------------------------------
-# Rendering + budget fitting
-# ---------------------------------------------------------------------------
-
-
 def _render_file_block(entry: dict[str, Any], max_symbols: int) -> str:
     lines = [entry['path']]
     for sym in entry['symbols'][:max_symbols]:
@@ -408,15 +332,6 @@ def _render_file_block(entry: dict[str, Any], max_symbols: int) -> str:
 
 
 def _fit_blocks(items: list[dict[str, Any]], char_budget: int) -> tuple[list[str], bool]:
-    """Greedily keep *items* (already in priority order) within *char_budget*.
-
-    Each item is either ``{'kind': 'text', 'text': str}`` (atomic — a section
-    header or a single project-shape line) or ``{'kind': 'file', 'entry': ...}``
-    (a ranked file whose symbol list is progressively trimmed — most symbols,
-    then fewer, then bare path — before the whole file is dropped). This is
-    what makes truncation drop the lowest-ranked *symbols* before the lowest-
-    ranked *files*, and the lowest-ranked files before higher-ranked ones.
-    """
     kept: list[str] = []
     used = 0
     truncated = False
@@ -453,27 +368,9 @@ def _fit_blocks(items: list[dict[str, Any]], char_budget: int) -> tuple[list[str
 
 
 def build_skeleton(project_root: str, task_text: str, token_budget: int = 1200) -> str:
-    """Render a deterministic, task-personalised project skeleton.
-
-    Zero LLM/embedder calls, always. Combines a gitignore-aware file walk of
-    *project_root* (mtime-cached) with the top task-relevant symbols per most
-    relevant file, fit within *token_budget* — truncating the lowest-ranked
-    symbols, then files, first, and noting when it had to.
-
-    Args:
-        project_root: Absolute path to the project to render a skeleton for.
-        task_text: The current task description; drives the relevance ranking.
-        token_budget: Approximate max tokens for the returned text (chars/4 or
-            tiktoken cl100k_base, whichever is available).
-
-    Returns:
-        A compact text block ready for injection into a system message. Never
-        raises and never returns an empty string — unexpected failures yield a
-        clearly labelled degraded block instead, logged loudly to stderr.
-    """
     try:
         return _build_skeleton_inner(project_root, task_text, token_budget)
-    except Exception as exc:  # loud, non-raising: this runs on the hot path
+    except Exception as exc:
         print(
             f"memory.skeleton: build_skeleton failed for {project_root!r} "
             f"({type(exc).__name__}: {exc}); returning a minimal degraded skeleton",
@@ -560,8 +457,6 @@ def _build_skeleton_inner(project_root: str, task_text: str, token_budget: int) 
     kept, truncated = _fit_blocks(items, char_budget)
     text = header + '\n'.join(kept)
 
-    # Safety net: the char proxy is conservative but not infallible for every
-    # tokenizer — verify with the real estimator and trim further if needed.
     while kept and _estimate_tokens(text) > token_budget:
         kept.pop()
         truncated = True

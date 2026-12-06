@@ -1,9 +1,3 @@
-"""Verify-scratch tool: run a throwaway snippet against the project without
-ever writing the verification harness into the project tree, so the model
-has a clean alternative to inlining repro/test harnesses into production
-source or repurposing a module's ``if __name__ == "__main__"`` block.
-"""
-
 from __future__ import annotations
 
 import os
@@ -16,9 +10,6 @@ from runtime.process import run_one_shot
 from tools.base import Tool
 from tools.result import ToolResult
 
-# Suffix chosen per interpreter for readability of the temp file (and so
-# language-aware tools/tracebacks referencing the path make sense). Falls
-# back to no suffix for interpreters not listed here.
 _INTERPRETER_SUFFIXES: dict[str, str] = {
     'python': '.py',
     'python3': '.py',
@@ -26,17 +17,13 @@ _INTERPRETER_SUFFIXES: dict[str, str] = {
     'php': '.php',
     'bash': '.sh',
     'sh': '.sh',
+    'rust': '.rs',
 }
 
-# Running the snippet with the project root as cwd is not enough to make project
-# imports work: an interpreter handed a script path puts the SCRIPT's directory on
-# the module search path, and this script deliberately lives in the system temp
-# dir. Observed live — a snippet opening with `from calc import add` against a
-# project whose calc.py sat right there in the working directory died on
-# ModuleNotFoundError, and the model, having been promised by this tool's own
-# description that imports resolve, burned two more calls inventing paths that did
-# not exist. The env var per interpreter puts the project root back on the search
-# path so the promise holds.
+_COMPILED: dict[str, str] = {
+    'rust': 'rustc --edition 2024 -o {binary} {source} && {binary}',
+}
+
 _MODULE_PATH_VARS: dict[str, str] = {
     'python': 'PYTHONPATH',
     'python3': 'PYTHONPATH',
@@ -45,18 +32,6 @@ _MODULE_PATH_VARS: dict[str, str] = {
 
 
 class VerifyScratch(Tool):
-    """Runs a throwaway snippet against the real project without writing it into the tree.
-
-    The snippet itself is written to a temporary file outside the project tree
-    (never under the project root) and executed with the project root as the
-    working directory *and* on the interpreter's module search path (see
-    ``_MODULE_PATH_VARS``), so imports and relative paths resolve exactly as they
-    would for the real code. The temp file is deleted after the run regardless
-    of outcome. Because the working directory is the project root, the snippet
-    still has write access to project files — it just isn't one itself, so it
-    should not write into project files.
-    """
-
     name = 'verify_scratch'
     description = (
         'Verifies a change end-to-end by running a THROWAWAY snippet against the '
@@ -70,7 +45,9 @@ class VerifyScratch(Tool):
         "silently breaks the file's real entry point. Caution: the snippet "
         'runs with write access to the project root, so it should not write '
         'into project files. Returns stdout, stderr, and exit_code; a zero '
-        "exit code means the snippet's assertions passed."
+        "exit code means the snippet's assertions passed. A rust snippet is "
+        'compiled with rustc as a standalone program and then run: it can use '
+        "the standard library only, not the project's crates or its dependencies."
     )
     action = 'run the verification snippet'
     oversize_hint = 'have the snippet print only the summary/assertions, not full data dumps'
@@ -102,23 +79,6 @@ class VerifyScratch(Tool):
     }
 
     def run(self, **kwargs: Any) -> ToolResult:
-        """Write *snippet* to a temp file outside the project tree and execute it
-        against the project root, without ever adding the harness to the project.
-
-        Args:
-            snippet: The verification code to run (required).
-            interpreter: Command used to execute the temp file (optional, default
-                "python"). Must be one of the keys in ``_INTERPRETER_SUFFIXES``;
-                this is validated even though the schema also declares an enum,
-                since direct dispatch can bypass schema validation.
-            timeout: Max seconds to wait (optional, default 60).
-
-        Returns:
-            A ``ToolResult`` describing success or failure, mirroring
-            ``run_command``'s foreground shape (stdout/stderr/exit_code/timed_out).
-            A non-zero exit code is treated as a failed verification and reported
-            as an error result so the agent's verify-gate is not cleared.
-        """
         snippet = kwargs.get('snippet') if isinstance(kwargs.get('snippet'), str) else ''
         interpreter = kwargs.get('interpreter') if isinstance(kwargs.get('interpreter'), str) else ''
         interpreter = interpreter or 'python'
@@ -147,10 +107,13 @@ class VerifyScratch(Tool):
                 fh.write(snippet)
 
             project_root = str(Path.cwd())
-            cmd = f'{interpreter} {shlex.quote(tmp_path)}'
+            template = _COMPILED.get(interpreter)
+            if template is None:
+                cmd = f'{interpreter} {shlex.quote(tmp_path)}'
+            else:
+                cmd = template.format(source=shlex.quote(tmp_path), binary=shlex.quote(tmp_path + '.bin'))
             path_var = _MODULE_PATH_VARS.get(interpreter)
             if path_var is not None:
-                # Prepend rather than replace: an inherited value stays usable.
                 quoted_root = shlex.quote(project_root)
                 cmd = f'{path_var}={quoted_root}${{{path_var}:+:${path_var}}} {cmd}'
             result = run_one_shot(cmd, project_root, timeout_seconds=timeout)
@@ -199,7 +162,8 @@ class VerifyScratch(Tool):
                 timed_out=False,
             )
         finally:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+            for leftover in (tmp_path, tmp_path + '.bin'):
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass

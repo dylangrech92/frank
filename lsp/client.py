@@ -219,6 +219,10 @@ class LSPClient:
         except RuntimeError:
             pass
 
+    @property
+    def ready(self) -> bool:
+        return not self._wait_until_quiescent or self._quiescent.is_set()
+
     def on_notification(self, method: str, callback: Callable[[Any], None]) -> None:
         self._notifications[method] = callback
 
