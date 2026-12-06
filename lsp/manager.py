@@ -27,6 +27,9 @@ EXTENSION_LANGUAGES: dict[str, str] = {
 }
 
 
+_FILE_CHANGE_TYPES: dict[str, int] = {"created": 1, "deleted": 3}
+
+
 def path_to_uri(path: str) -> str:
     return pathlib.Path(path).resolve().as_uri()
 
@@ -291,11 +294,20 @@ class LSPManager:
             except Exception:  # noqa: E722
                 pass
 
+    def _did_change_watched_file(self, kind: str, path: str) -> None:
+        params = {"changes": [{"uri": path_to_uri(path), "type": _FILE_CHANGE_TYPES[kind]}]}
+        clients = {id(client): client for _, client in self.snapshot_clients()}
+        for client in clients.values():
+            client.notify("workspace/didChangeWatchedFiles", params)
+
     def handle_mutation(self, event: dict) -> None:
         kind = event["kind"]
         path = event["path"]
 
         try:
+            if kind in ("created", "deleted"):
+                self._did_change_watched_file(kind, path)
+
             if kind == "created":
                 client = self._client_for_file(path)
                 if client is not None:
