@@ -28,6 +28,23 @@ def _file_path(uri: str) -> str:
         return uri
 
 
+def _same_problem(a: dict, b: dict) -> bool:
+    return (
+        a.get("source") != b.get("source")
+        and a.get("range") == b.get("range")
+        and a.get("severity") == b.get("severity")
+        and (a.get("code") == b.get("code") or not a.get("code") or not b.get("code"))
+    )
+
+
+def _drop_repeats(diagnostics: list[dict]) -> list[dict]:
+    kept: list[dict] = []
+    for diag in diagnostics:
+        if not any(_same_problem(diag, other) for other in kept):
+            kept.append(diag)
+    return kept
+
+
 def is_deprecated(diagnostic: dict) -> bool:
     return _TAG_DEPRECATED in (diagnostic.get("tags") or [])
 
@@ -42,7 +59,7 @@ class DiagnosticsStore:
 
     def handle_publish(self, params: dict) -> None:
         uri = params["uri"]
-        diagnostics = params["diagnostics"]
+        diagnostics = _drop_repeats(params["diagnostics"])
 
         with self.condition:
             self._diags[uri] = diagnostics
@@ -149,6 +166,16 @@ class DiagnosticsStore:
                 where += f" +{len(files) - len(shown)} more"
 
             return "⚠ " + ", ".join(parts) + f" in {where}"
+
+    def problem_positions(self, uri: str) -> set[tuple[int, int]]:
+        with self.condition:
+            positions: set[tuple[int, int]] = set()
+            for diag in self._diags.get(uri, []):
+                if diag.get("severity") not in (1, 2, None):
+                    continue
+                start = diag.get("range", {}).get("start", {})
+                positions.add((int(start.get("line", 0)) + 1, int(start.get("character", 0)) + 1))
+            return positions
 
     def full(self, file_filter: str | None = None) -> list[tuple[str, dict]]:
         result: list[tuple[str, dict]] = []

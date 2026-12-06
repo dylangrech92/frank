@@ -188,7 +188,7 @@ def _dispatch_sequential_call(
             )
             if lint_pre is not None and resolved_call_path in new_paths:
                 lint_suffix = _lint_delta_suffix(
-                    lint_pre, call, str(session.project_root)
+                    lint_pre, call, str(session.project_root), new_events
                 )
     return result, lint_suffix
 
