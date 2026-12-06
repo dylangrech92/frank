@@ -41,6 +41,7 @@
   "debug_adapters": {
     "python":     {"command": ["python3", "-m", "debugpy.adapter"]},
     "php":        {"command": ["node", "${CODING_AGENT_PHP_ADAPTER}"]},
-    "javascript": {"command": ["node", "${CODING_AGENT_JS_ADAPTER}"], "transport": "tcp"}
+    "javascript": {"command": ["node", "${CODING_AGENT_JS_ADAPTER}"], "transport": "tcp"},
+    "rust":       {"command": ["xcrun", "lldb-dap"]}
   }
 }

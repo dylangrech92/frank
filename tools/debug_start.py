@@ -1,5 +1,3 @@
-"""debug_start tool — launch a debug session for a target script."""
-
 from __future__ import annotations
 
 import os
@@ -8,6 +6,7 @@ from typing import Any
 from tools.base import Tool
 from tools.result import ToolResult
 from dap.manager import DebugUnavailableError
+from lsp.manager import EXTENSION_LANGUAGES
 
 
 def _format_stop(d: dict, root: str) -> str:
@@ -35,17 +34,14 @@ def _format_stop(d: dict, root: str) -> str:
 
 
 class DebugStart(Tool):
-    """Start a debug session for a script at ``path`` (or a raw launch-config dict).
-
-    Runs to the first breakpoint or program end and reports where execution stopped,
-    with the call stack.
-    """
-
     name = "debug_start"
     description = (
         'Start a debug session for a script at path (or a raw launch-config dict). '
         'Runs to the first breakpoint or program end and reports where execution stopped, '
-        'with the call stack.'
+        'with the call stack. For Rust (.rs), cargo builds the target first and the path '
+        'picks what runs: a binary\'s main file (src/main.rs, src/bin/<name>.rs) runs that '
+        'binary, an integration test file (tests/<name>.rs) runs that test binary, and any '
+        'other .rs file runs the unit tests of its crate\'s library, or of its only binary.'
     )
     parameters: dict[str, Any] = {
         "type": "object",
@@ -79,15 +75,8 @@ class DebugStart(Tool):
         language = kwargs.get("language")
         if not language:
             if isinstance(target, str) and target:
-                ext = os.path.splitext(target)[1].lstrip(".").lower()
-                language = {
-                    "py": "python",
-                    "php": "php",
-                    "js": "javascript",
-                    "mjs": "javascript",
-                    "cjs": "javascript",
-                    "ts": "typescript",
-                }.get(ext, ext or "python")
+                ext = os.path.splitext(target)[1].lower()
+                language = EXTENSION_LANGUAGES.get(ext) or ext.lstrip(".") or "python"
             else:
                 language = "python"
 

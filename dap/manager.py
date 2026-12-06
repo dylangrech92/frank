@@ -1,12 +1,18 @@
-"""Debug Adapter Protocol manager - owns breakpoint registry, session lifecycle, and stop state."""
-
 from __future__ import annotations
 
+import json
 import os
 import queue
+import re
+import subprocess
+from pathlib import Path
 from typing import Any
 
 from dap.client import DAPClient
+
+
+_SIZE_SUMMARY = re.compile(r"^size=(\d+)$")
+_ELEMENTS_SHOWN = 10
 
 
 class DebugUnavailableError(Exception):
@@ -14,20 +20,7 @@ class DebugUnavailableError(Exception):
 
 
 class DAPManager:
-    """The ONLY stateful debug subsystem.
-
-    Owns the breakpoint registry (settable before OR during a session),
-    the live DAPClient handle, and the current stop state (thread id, frame id,
-    cached stack) which PERSISTS BETWEEN CALLS.
-    """
-
     def __init__(self, config_adapters: dict, root_path: str) -> None:
-        """Initialise the debug manager.
-
-        Args:
-            config_adapters: The ``debug_adapters`` mapping from config.json.
-            root_path: Absolute path to the project root directory.
-        """
         self._config_adapters = config_adapters
         self._root = os.path.realpath(root_path)
         self._client: DAPClient | None = None
@@ -41,25 +34,15 @@ class DAPManager:
         self._synthesizers["python"] = self._synthesize_python
         self._synthesizers["php"] = self._synthesize_php
         self._synthesizers["javascript"] = self._synthesize_js
+        self._synthesizers["rust"] = self._synthesize_rust
         self._parent_client: DAPClient | None = None
         self._server_proc = None
 
     @property
     def active(self) -> bool:
-        """Whether there is a live debug session."""
         return self._client is not None and self._client.alive
 
     def set_breakpoint(self, file: str, line: int, condition: str | None = None) -> dict:
-        """Register or replace a breakpoint at *file:*line with optional *condition*.
-
-        Args:
-            file: File path (relative to root or absolute).
-            line: Line number.
-            condition: Optional hit-condition expression string.
-
-        Returns:
-            Dict describing the registered breakpoint and verification status.
-        """
         if os.path.isabs(file):
             abspath = os.path.realpath(file)
         else:
@@ -93,15 +76,6 @@ class DAPManager:
         }
 
     def clear_breakpoint(self, file: str, line: int | None = None) -> int:
-        """Remove breakpoint(s) at *file*, optionally restricted to one *line*.
-
-        Args:
-            file: File path (relative or absolute).
-            line: If provided, clear only this line. If ``None``, clear all lines in file.
-
-        Returns:
-            Count of breakpoints removed.
-        """
         if os.path.isabs(file):
             abspath = os.path.realpath(file)
         else:
@@ -127,7 +101,6 @@ class DAPManager:
         return removed
 
     def list_breakpoints(self) -> list[dict]:
-        """Return a flat list of every registered breakpoint across all files."""
         result: list[dict] = []
         for abspath, entries in self._breakpoints.items():
             for entry in entries:
@@ -139,19 +112,6 @@ class DAPManager:
         return result
 
     def start(self, target: str | None = None, config: dict | None = None, language: str = "python") -> dict:
-        """Start a debug adapter session for *language*, optionally debugging *target*.
-
-        Args:
-            target: File to run/debug (used for synthesizing a launch config).
-            config: Raw launch configuration; if given supersedes synthesis.
-            language: Key into ``_config_adapters`` dict.
-
-        Returns:
-            Dict with ``state``, ``reason``, and optionally ``location`` and ``stack``.
-
-        Raises:
-            DebugUnavailableError: When no adapter is configured for *language* or binary not found.
-        """
         cmd_entry = self._config_adapters.get(language)
         if cmd_entry is None:
             raise DebugUnavailableError(f"debug adapter not configured for {language}")
@@ -172,6 +132,7 @@ class DAPManager:
         if cmd_entry.get("transport") == "tcp":
             return self._start_tcp_session(target, config, language, command)
 
+        launch_config = config if config is not None else self._synthesize(target, language)
         try:
             self._client = DAPClient.spawn_stdio(command, cwd=self._root, name=f"debug-{language}")
         except FileNotFoundError as exc:
@@ -181,7 +142,6 @@ class DAPManager:
         self._client.on_event("terminated", lambda body: self._stop_queue.put(("terminated", body)))
         self._client.on_event("exited", lambda body: None)
 
-        # Pinned sequence - debugpy defers `initialized` until after launch.
         caps = self._client.request(
             "initialize",
             {
@@ -197,7 +157,6 @@ class DAPManager:
         )
         self._caps = caps
 
-        launch_config = config if config is not None else self._synthesize(target, language)
         launch_seq = self._client.send_request_nowait("launch", launch_config)
         self._client.wait_event("initialized", timeout=15.0)
         self._send_all_breakpoints()
@@ -207,14 +166,6 @@ class DAPManager:
         return self._await_stop(timeout=20.0)
 
     def control(self, action: str) -> dict:
-        """Run a debug control action (continue / step_over / step_into / step_out / pause).
-
-        Args:
-            action: One of ``"continue"``, ``"step_over"``, ``"step_into"``, ``"step_out"``, ``"pause"``.
-
-        Returns:
-            Dict with updated stop state or terminated state.
-        """
         mapping = {
             "continue": "continue",
             "step_over": "next",
@@ -233,14 +184,6 @@ class DAPManager:
         return self._await_stop(timeout=20.0)
 
     def evaluate(self, expression: str) -> dict:
-        """Evaluate *expression* in the frame captured from the last stop event.
-
-        Args:
-            expression: The source-expression string to evaluate at this breakpoint.
-
-        Returns:
-            Dict with ``result`` and ``type`` keys from DAP evaluate response.
-        """
         if not self.active:
             raise DebugUnavailableError("no active debug session")
 
@@ -255,14 +198,6 @@ class DAPManager:
         }
 
     def variables(self, scope: str | None = None) -> dict:
-        """Return variable scopes for the current frame.
-
-        Args:
-            scope: If given, only include scopes whose name contains this substring (case-insensitive).
-
-        Returns:
-            Dict mapping scope names to their variable dicts (name -> value).
-        """
         if not self.active:
             raise DebugUnavailableError("no active debug session")
 
@@ -281,11 +216,24 @@ class DAPManager:
             vbody = self._client.request(
                 "variables", {"variablesReference": ref}, timeout=15.0
             )
-            out[name] = {v.get("name"): v.get("value") for v in vbody.get("variables", [])}
+            out[name] = {v.get("name"): self._render_value(v) for v in vbody.get("variables", [])}
         return out
 
+    def _render_value(self, variable: dict) -> Any:
+        value = variable.get("value")
+        size = _SIZE_SUMMARY.match(str(value))
+        reference = variable.get("variablesReference", 0)
+        if size is None or not reference:
+            return value
+        children = self._client.request(
+            "variables",
+            {"variablesReference": reference, "start": 0, "count": _ELEMENTS_SHOWN},
+            timeout=15.0,
+        ).get("variables", [])[:_ELEMENTS_SHOWN]
+        more = ", ..." if int(size.group(1)) > len(children) else ""
+        return f"{value} [{', '.join(str(c.get('value')) for c in children)}{more}]"
+
     def stack(self) -> list[dict]:
-        """Return the cached frames from the most recent stop event."""
         return [
             {
                 "id": f.get("id"),
@@ -297,7 +245,6 @@ class DAPManager:
         ]
 
     def stop(self) -> dict:
-        """Gracefully tear down the debug adapter session."""
         if self._client is not None:
             try:
                 self._client.shutdown()
@@ -333,10 +280,7 @@ class DAPManager:
 
         return {"state": "terminated"}
 
-    # ------------------------------------------------------------------ private helpers
-
     def _synthesize(self, target: str | None, language: str) -> dict:
-        """Use a registered synthesiser function to build a launch config for *language*."""
         syn_fn = self._synthesizers.get(language)
         if syn_fn is None:
             raise DebugUnavailableError(f"no launch-config synthesizer for {language}")
@@ -345,7 +289,6 @@ class DAPManager:
         return syn_fn(target)
 
     def _synthesize_python(self, target: str) -> dict:
-        """Build a debugpy ``launch`` config from a *target* path."""
         program = os.path.realpath(os.path.join(self._root, target)) if not os.path.isabs(target) else target
         return {
             "type": "python",
@@ -358,12 +301,6 @@ class DAPManager:
         }
 
     def _synthesize_php(self, target: str) -> dict:
-        """Build a vscode-php-debug ``launch`` config from a *target* path.
-
-        Uses Xdebug listen-mode: the adapter listens on ``port`` and the PHP
-        process (started by the adapter with the given ``runtimeArgs``) connects
-        back via ``xdebug.start_with_request``.
-        """
         program = os.path.realpath(os.path.join(self._root, target)) if not os.path.isabs(target) else target
         return {
             "type": "php",
@@ -383,12 +320,6 @@ class DAPManager:
         }
 
     def _synthesize_js(self, target: str) -> dict:
-        """Build a js-debug (pwa-node) ``launch`` config from a *target* path.
-
-        js-debug runs as a TCP DAP server (the parent session); the actual Node
-        process stops in a child session opened via the ``startDebugging`` reverse
-        request, where breakpoints bind.
-        """
         program = os.path.realpath(os.path.join(self._root, target)) if not os.path.isabs(target) else target
         return {
             "type": "pwa-node",
@@ -400,15 +331,72 @@ class DAPManager:
             "stopOnEntry": False,
         }
 
-    def _start_tcp_session(self, target, config, language, command) -> dict:
-        """Start a TCP DAP-server adapter (js-debug) and drive its parent/child flow.
+    def _synthesize_rust(self, target: str) -> dict:
+        source = Path(self._root, target).resolve()
+        package_dir = next((d for d in source.parents if (d / "Cargo.toml").is_file()), None)
+        if package_dir is None:
+            raise DebugUnavailableError(f"{target} is not inside a Cargo package")
 
-        Spawns ``command <port> 127.0.0.1`` as a DAP server, connects the parent
-        session, then answers the adapter's ``startDebugging`` reverse request by
-        opening the child session (same port) where breakpoints bind and Node stops.
-        The child is promoted to ``self._client`` so all debuggee operations
-        (breakpoints, control, evaluate, stack) target it.
-        """
+        metadata = json.loads(_cargo(["metadata", "--no-deps", "--format-version", "1"], package_dir))
+        manifest = package_dir / "Cargo.toml"
+        package = next(p for p in metadata["packages"] if Path(p["manifest_path"]).resolve() == manifest)
+        targets = package["targets"]
+        chosen = next(
+            (t for t in targets if Path(t["src_path"]).resolve() == source and {"bin", "test"} & set(t["kind"])),
+            None,
+        )
+        if chosen is not None and "bin" in chosen["kind"]:
+            build, is_test = ["build", "--bin", chosen["name"]], False
+        elif chosen is not None:
+            build, is_test = ["test", "--no-run", "--test", chosen["name"]], True
+        else:
+            libraries = [t for t in targets if not {"bin", "test", "bench", "example", "custom-build"} & set(t["kind"])]
+            binaries = [t for t in targets if "bin" in t["kind"]]
+            if libraries:
+                chosen, build = libraries[0], ["test", "--no-run", "--lib"]
+            elif len(binaries) == 1:
+                chosen, build = binaries[0], ["test", "--no-run", "--bin", binaries[0]["name"]]
+            else:
+                raise DebugUnavailableError(
+                    f"cannot tell which binary's tests cover {target}; pass the binary's main file instead"
+                )
+            is_test = True
+
+        program = None
+        errors: list[str] = []
+        full_debug_info = ["--config", "profile.dev.debug=true", "--config", "profile.test.debug=true"]
+        for line in _cargo(build + full_debug_info + ["--message-format=json"], package_dir, check=False).splitlines():
+            message = json.loads(line) if line.startswith("{") else {}
+            if message.get("reason") == "compiler-message" and message["message"].get("level") == "error":
+                errors.append(message["message"].get("rendered") or message["message"].get("message", ""))
+            elif (
+                message.get("reason") == "compiler-artifact"
+                and message.get("executable")
+                and message["target"]["name"] == chosen["name"]
+                and message["profile"]["test"] == is_test
+            ):
+                program = message["executable"]
+        if program is None:
+            detail = errors[0] if errors else "no executable was produced"
+            raise DebugUnavailableError(f"cargo {' '.join(build)} failed: {detail}")
+
+        sysroot = subprocess.run(
+            ["rustc", "--print", "sysroot"], cwd=package_dir, capture_output=True, text=True, check=True
+        ).stdout.strip()
+        return {
+            "type": "lldb-dap",
+            "request": "launch",
+            "name": "coding-agent-rust",
+            "program": program,
+            "cwd": str(package_dir),
+            "initCommands": [
+                f"command script import {sysroot}/lib/rustlib/etc/lldb_lookup.py",
+                f"command source -s 0 {sysroot}/lib/rustlib/etc/lldb_commands",
+            ],
+            "stopOnEntry": False,
+        }
+
+    def _start_tcp_session(self, target, config, language, command) -> dict:
         import socket as _socket
         import subprocess as _subprocess
         import time as _time
@@ -486,12 +474,10 @@ class DAPManager:
         return self._await_stop(timeout=25.0)
 
     def _send_all_breakpoints(self) -> None:
-        """Push all registered breakpoints to a live adapter."""
         for abspath in list(self._breakpoints):
             self._send_breakpoints_for(abspath)
 
     def _send_breakpoints_for(self, abspath: str) -> bool | None:
-        """Send ``setBreakpoints`` for *abspath*; return verified status of last entry (or ``None``)."""
         entries = list(self._breakpoints.get(abspath, []))
         bps: list[dict[str, Any]] = []
         for e in entries:
@@ -512,7 +498,6 @@ class DAPManager:
         return bool(last_entry.get("verified", False))
 
     def _await_stop(self, timeout: float) -> dict:
-        """Block until the debug adapter sends a ``stopped`` or ``terminated`` event."""
         try:
             name, body = self._stop_queue.get(timeout=timeout)
         except queue.Empty:
@@ -524,7 +509,6 @@ class DAPManager:
             self._frames = []
             return {"state": "terminated", "reason": "terminated"}
 
-        # stopped
         tid = body.get("threadId")
         if tid is not None:
             self._thread_id = tid
@@ -552,3 +536,16 @@ class DAPManager:
             "thread_id": self._thread_id,
             "stack": self.stack(),
         }
+
+
+def _cargo(args: list[str], cwd: Path, check: bool = True) -> str:
+    try:
+        result = subprocess.run(["cargo", *args], cwd=cwd, capture_output=True, text=True, timeout=600)
+    except FileNotFoundError as exc:
+        raise DebugUnavailableError("cargo not found on PATH") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise DebugUnavailableError(f"cargo {' '.join(args)} timed out after 600s") from exc
+    if check and result.returncode != 0:
+        detail = next((ln for ln in result.stderr.splitlines() if ln.startswith("error")), result.stderr.strip())
+        raise DebugUnavailableError(f"cargo {' '.join(args)} failed: {detail}")
+    return result.stdout
