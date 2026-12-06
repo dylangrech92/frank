@@ -91,17 +91,20 @@ def normalize_locations(result) -> list[dict]:
     return out
 
 
+def display_path(abs_path: str, root_path: str) -> str:
+    rel = os.path.relpath(abs_path, root_path)
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+        return abs_path
+    return rel
+
+
 def format_location(uri: str, line: int, character: int, root_path: str) -> str:
     try:
-        abs_path = uri_to_path(uri)
-        rel = os.path.relpath(abs_path, root_path)
+        shown = display_path(uri_to_path(uri), root_path)
     except Exception:  # noqa: E722
         return f"{uri}:{line + 1}:{character + 1}"
 
-    if rel == os.pardir or rel.startswith(os.pardir + os.sep):
-        return f"{abs_path}:{line + 1}:{character + 1}"
-
-    return f"{rel}:{line + 1}:{character + 1}"
+    return f"{shown}:{line + 1}:{character + 1}"
 
 
 def render_locations(result, root_path: str) -> list[str]:

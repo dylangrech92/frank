@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
 from lsp.manager import LSPUnavailableError, path_to_uri
-from lsp.locations import format_location, symbol_kind_name
+from lsp.locations import display_path, format_location, symbol_kind_name
 from tools.base import Tool
 from tools.result import ToolResult
 
@@ -100,7 +99,7 @@ class CallHierarchy(Tool):
                 f'no language server configured for this file type '
                 f'({Path(raw_path).suffix})',
                 code='lsp-unavailable',
-                hint=f'Try get_diagnostics for a supported file type.',
+                hint='Try get_diagnostics for a supported file type.',
             )
 
         try:
@@ -198,7 +197,7 @@ class CallHierarchy(Tool):
 
             lines.append(f'{name} [{kind_str}] — {location_str}')
 
-        rel = os.path.relpath(str(resolved), Path.cwd())
+        rel = display_path(str(resolved), str(Path.cwd()))
 
         return ToolResult.ok(
             '\n'.join(lines),

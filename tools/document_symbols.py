@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
 from lsp.manager import LSPUnavailableError, path_to_uri
-from lsp.locations import flatten_symbols, render_symbol_line
+from lsp.locations import display_path, flatten_symbols, render_symbol_line
 from tools.base import Tool
 from tools.result import ToolResult
 
@@ -58,7 +57,7 @@ class DocumentSymbols(Tool):
                 f'no language server configured for this file type '
                 f'({Path(raw_path).suffix})',
                 code='lsp-unavailable',
-                hint=f'Try get_diagnostics for a supported file type.',
+                hint='Try get_diagnostics for a supported file type.',
             )
 
         try:
@@ -96,7 +95,7 @@ class DocumentSymbols(Tool):
             return ToolResult.ok(f'no symbols in {raw_path}')
 
         lines = [render_symbol_line(s, str(MANAGER._root_path)) for s in syms]
-        rel = os.path.relpath(str(resolved), Path.cwd())
+        rel = display_path(str(resolved), str(Path.cwd()))
 
         return ToolResult.ok(
             '\n'.join(lines),
