@@ -6,7 +6,7 @@ from typing import Any
 
 from tools.base import Tool
 from tools.result import ToolResult
-from tools._sandbox import resolve_in_root
+from lsp.locations import display_path
 from tools._rg import IGNORE_GLOB, locate_rg, strip_dot_prefix
 
 
@@ -19,7 +19,7 @@ class FindFiles(Tool):
     name = 'find_files'
     description = (
         'Find files by NAME/glob pattern (gitignore-aware), returning paths '
-        'relative to the project root. Use grep to search file contents, '
+        'relative to the project root, absolute outside it. Use grep to search file contents, '
         'find_symbol for code symbols.'
     )
     action = 'find files'
@@ -40,8 +40,8 @@ class FindFiles(Tool):
             'path': {
                 'type': 'string',
                 'description': (
-                    'Subdirectory relative to the project root to limit the '
-                    'search to. Must be a relative path.'
+                    'Directory to limit the search to: relative to the project '
+                    'root, or an absolute path anywhere.'
                 ),
             },
         },
@@ -60,30 +60,20 @@ class FindFiles(Tool):
         raw_path: str | None = kwargs.get('path')
         root = Path.cwd()
 
-        search_dir = root
-        relative_path: str | None = None
+        scope = '.'
         if raw_path is not None:
-            try:
-                search_dir = resolve_in_root(root, raw_path)
-            except ValueError:
-                return ToolResult.err(
-                    f'{raw_path} escapes the project root.',
-                    code='path-escapes-root',
-                )
-
+            search_dir = (root / Path(raw_path).expanduser()).resolve()
             if not search_dir.is_dir():
                 return ToolResult.err(
                     f'{raw_path} is not an existing directory.',
                     code='not-a-directory',
                 )
 
-            relative_path = str(search_dir.relative_to(root))
+            scope = display_path(str(search_dir), str(root))
 
         rg, rg_error = locate_rg()
         if rg is None:
             return rg_error  # type: ignore[return-value]
-
-        scope = relative_path if relative_path is not None else '.'
 
         glob = pattern if any(c in _GLOB_METACHARS for c in pattern) else f'*{pattern}*'
 

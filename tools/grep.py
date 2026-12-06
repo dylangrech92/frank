@@ -6,7 +6,7 @@ from typing import Any
 
 from tools.base import Tool
 from tools.result import ToolResult
-from tools._sandbox import resolve_in_root
+from lsp.locations import display_path
 from tools._rg import IGNORE_GLOB, locate_rg, strip_dot_prefix
 
 
@@ -30,7 +30,7 @@ class Grep(Tool):
             },
             'path': {
                 'type': 'string',
-                'description': 'File or directory to search, relative to the project root. Defaults to the whole project.',
+                'description': 'File or directory to search: relative to the project root, or an absolute path anywhere. Defaults to the whole project.',
             },
             'glob': {
                 'type': 'string',
@@ -53,13 +53,10 @@ class Grep(Tool):
 
         target = '.'
         if raw_path is not None:
-            try:
-                resolved = resolve_in_root(root, raw_path)
-            except ValueError:
-                return ToolResult.err(f'{raw_path} escapes the project root.', code='path-escapes-root')
+            resolved = (root / Path(raw_path).expanduser()).resolve()
             if not resolved.exists():
                 return ToolResult.err(f'{raw_path} does not exist.', code='path-not-found')
-            target = str(resolved.relative_to(root))
+            target = display_path(str(resolved), str(root))
 
         rg, rg_error = locate_rg()
         if rg is None:

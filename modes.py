@@ -35,8 +35,9 @@ them.
 Tools to use:
 - find_symbol and call_hierarchy to locate a name and trace its callers,
   definitions and references, in the project and in any dependency source
-  its language server indexes; grep and find_files to search; read_file
-  (any path, inside or outside the project tree) and document_symbols to read.
+  its language server indexes; grep and find_files to search and read_file
+  and document_symbols to read, at any path inside or outside the project
+  tree.
 - lint and get_diagnostics for read-only reports.
 - run_command for read-only shell work such as git history (git log,
   git show, git blame, git diff).
