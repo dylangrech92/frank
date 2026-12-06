@@ -70,10 +70,15 @@ from tools import _sandbox
 _sandbox.subscribe_mutations(_mutate_tracker)
 
 
-def diagnostics_snapshot():
+def diagnostics_snapshot(calls=()):
     try:
         from diagnostics import STORE
+        import main as main_module
 
+        manager = main_module.MANAGER
+        if manager is not None and not all(getattr(get_tool(c.name), "parallel_safe", False) for c in calls):
+            for _, client in manager.snapshot_clients():
+                client.wait_for_idle()
         return STORE.snapshot_issues()
     except Exception as exc:  # noqa: E722
         print(f"diagnostics-snapshot-error: {exc}", file=sys.stderr, flush=True)
@@ -96,6 +101,7 @@ def diagnostics_inject_summary(session: Session, baseline) -> None:
         seen_uris: set[str] = set()
         filtered_uris: list[str] = []
         baselines: dict[str, int] = {}
+        edited_languages: set[str] = set()
 
         for event in events:
             kind = event.get("kind")
@@ -119,10 +125,14 @@ def diagnostics_inject_summary(session: Session, baseline) -> None:
 
             seen_uris.add(uri_str)
             filtered_uris.append(uri_str)
+            edited_languages.add(lang_id)
             baselines[uri_str] = event.get("baseline", 0)
 
         if filtered_uris:
             STORE.wait_for_publish(filtered_uris, baselines, 2.0)
+            for language, client in manager.snapshot_clients():
+                if language in edited_languages:
+                    client.settle_after_save()
 
         s = STORE.summary(baseline)
         if s is not None:
@@ -263,7 +273,7 @@ def _dispatch_round(
     on_delta: Callable[[str], None] | None,
 ) -> None:
     calls = response.tool_calls
-    diag_baseline = diagnostics_snapshot()
+    diag_baseline = diagnostics_snapshot(calls)
     if on_delta is not None and response.text:
         if state.streamed == 0:
             on_delta(response.text)

@@ -1,32 +1,15 @@
-"""Shared lint-runner layer used by the ``lint`` tool (and, later, reactive
-lint-delta injection in ``agent.py``).
-
-The leading underscore keeps this module out of tool discovery by the registry
-(mirrors ``tools/_sandbox.py``).
-
-Exports the pinned interface other slices build against::
-
-    run_lint(paths, project_root) -> LintReport
-    LintReport.issues: list[LintIssue]        # path, line, col, rule, severity, message, source
-    LintReport.unavailable: dict[str, str]    # language -> reason (missing binary etc.)
-
-Do not change this shape without updating every caller.
-"""
-
 from __future__ import annotations
 
 import json
 import os
 import shlex
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
 from runtime.process import run_one_shot
 
-# File extension (lowercase, with leading dot) -> language key used to look up
-# the `linters` config block and to select a result parser.
 EXTENSION_LANGUAGE: dict[str, str] = {
     '.py': 'python',
     '.js': 'javascript',
@@ -36,22 +19,20 @@ EXTENSION_LANGUAGE: dict[str, str] = {
     '.ts': 'typescript',
     '.tsx': 'typescript',
     '.php': 'php',
+    '.rs': 'rust',
 }
 
-# Fallback linter commands used when config.json has no (or an incomplete)
-# `linters` block. Kept in sync with the defaults documented in config.json.
 DEFAULT_LINTERS: dict[str, dict[str, list[str]]] = {
     'python': {'command': ['ruff', 'check', '--output-format', 'json']},
     'javascript': {'command': ['eslint', '--format', 'json']},
     'typescript': {'command': ['eslint', '--format', 'json']},
     'php': {'command': ['phpstan', 'analyse', '--error-format', 'json', '--no-progress', '--level', '0']},
+    'rust': {'command': ['cargo', 'clippy', '--workspace', '--all-targets', '--message-format=json']},
 }
 
-# Directory names skipped while scanning for languages present in a target
-# directory (whole-project / subdirectory lint modes).
 _SKIP_DIRS = frozenset({
     '.git', 'node_modules', 'venv', '.venv', '__pycache__', 'dist', 'build',
-    'vendor', '.tox', '.mypy_cache', '.pytest_cache', '.ruff_cache',
+    'vendor', '.tox', '.mypy_cache', '.pytest_cache', '.ruff_cache', 'target',
 })
 
 _LINT_TIMEOUT_SECONDS = 60
@@ -61,13 +42,13 @@ _LINT_TIMEOUT_SECONDS = 60
 class LintIssue:
     """A single normalized lint finding."""
 
-    path: str  # project-root-relative path
+    path: str
     line: int
     col: int
     rule: str
-    severity: str  # 'error' | 'warning' | 'info' | 'hint'
+    severity: str
     message: str
-    source: str  # linter name, e.g. 'ruff', 'eslint', 'phpstan'
+    source: str
 
 
 @dataclass(slots=True)
@@ -79,7 +60,6 @@ class LintReport:
 
 
 def _relpath(filename: str, project_root: Path) -> str:
-    """Return *filename* relative to *project_root*, falling back to *filename* as-is."""
     try:
         return os.path.relpath(filename, project_root)
     except ValueError:
@@ -87,7 +67,6 @@ def _relpath(filename: str, project_root: Path) -> str:
 
 
 def _parse_ruff(stdout: str, project_root: Path) -> list[LintIssue]:
-    """Parse ``ruff check --output-format json`` output."""
     data = json.loads(stdout) if stdout.strip() else []
     if not isinstance(data, list):
         raise ValueError('unexpected ruff output shape (expected a JSON array)')
@@ -108,7 +87,6 @@ def _parse_ruff(stdout: str, project_root: Path) -> list[LintIssue]:
 
 
 def _parse_eslint(stdout: str, project_root: Path) -> list[LintIssue]:
-    """Parse ``eslint --format json`` output."""
     data = json.loads(stdout) if stdout.strip() else []
     if not isinstance(data, list):
         raise ValueError('unexpected eslint output shape (expected a JSON array)')
@@ -131,7 +109,6 @@ def _parse_eslint(stdout: str, project_root: Path) -> list[LintIssue]:
 
 
 def _parse_phpstan(stdout: str, project_root: Path) -> list[LintIssue]:
-    """Parse ``phpstan analyse --error-format json`` output."""
     data = json.loads(stdout) if stdout.strip() else {}
     if not isinstance(data, dict):
         raise ValueError('unexpected phpstan output shape (expected a JSON object)')
@@ -156,25 +133,43 @@ def _parse_phpstan(stdout: str, project_root: Path) -> list[LintIssue]:
     return issues
 
 
+def _parse_clippy(stdout: str, project_root: Path) -> list[LintIssue]:
+    issues: list[LintIssue] = []
+    for line in stdout.splitlines():
+        if not line.startswith('{'):
+            continue
+        record = json.loads(line)
+        if record.get('reason') != 'compiler-message':
+            continue
+        message = record.get('message') or {}
+        level = message.get('level')
+        span = next((s for s in message.get('spans') or [] if s.get('is_primary')), None)
+        if level not in ('error', 'warning') or span is None:
+            continue
+        issue = LintIssue(
+            path=_relpath(str(project_root / str(span.get('file_name', ''))), project_root),
+            line=int(span.get('line_start') or 0),
+            col=int(span.get('column_start') or 0),
+            rule=str((message.get('code') or {}).get('code') or ''),
+            severity=level,
+            message=str(message.get('message') or ''),
+            source='clippy',
+        )
+        if issue not in issues:
+            issues.append(issue)
+    return issues
+
+
 _PARSERS: dict[str, Callable[[str, Path], list[LintIssue]]] = {
     'python': _parse_ruff,
     'javascript': _parse_eslint,
     'typescript': _parse_eslint,
     'php': _parse_phpstan,
+    'rust': _parse_clippy,
 }
 
 
 def _load_linters_config(project_root: Path) -> dict[str, dict]:
-    """Load the ``linters`` config block for *project_root*.
-
-    Reads ``config.json`` (or the path in ``CODING_AGENT_CONFIG``) the same
-    way ``tools/run_tests.py`` reads ``test_runners`` -- directly from the
-    JSON file rather than through the ``Config`` dataclass, so this module has
-    no import-time dependency on the harness's config-loading path. Missing
-    file, missing key, or a malformed block all fall back to
-    :data:`DEFAULT_LINTERS`; entries present in the file override the default
-    for that language only.
-    """
     config_path = Path(os.environ.get('CODING_AGENT_CONFIG', 'config.json'))
     if not config_path.is_absolute():
         config_path = project_root / config_path
@@ -198,7 +193,6 @@ def _load_linters_config(project_root: Path) -> dict[str, dict]:
 
 
 def _detect_languages_in_dir(directory: Path) -> set[str]:
-    """Walk *directory* (skipping common noise dirs) and return languages present."""
     found: set[str] = set()
     for root, dirs, files in os.walk(directory):
         dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith('.')]
@@ -207,33 +201,16 @@ def _detect_languages_in_dir(directory: Path) -> set[str]:
             if lang:
                 found.add(lang)
         if found >= set(_PARSERS):
-            break  # every lintable language already found; no need to keep walking
+            break
     return found
 
 
 def run_lint(paths: list[str] | None, project_root: str) -> LintReport:
-    """Run configured linters over *paths* (or the whole project) and normalize results.
-
-    Args:
-        paths: File and/or directory paths (absolute, or relative to
-            *project_root*) to lint. ``None`` or an empty list lints the
-            entire project.
-        project_root: The project root; linter subprocesses run with this as
-            their working directory, and every reported path is relative to it.
-
-    Returns:
-        A :class:`LintReport` with normalized ``issues`` and an
-        ``unavailable`` map of language -> reason (e.g. a missing binary,
-        a timeout, or unparseable linter output) for languages that were
-        detected but could not be linted.
-    """
     project_root_path = Path(project_root).resolve()
     linters_cfg = _load_linters_config(project_root_path)
 
     targets = paths if paths else [str(project_root_path)]
 
-    # Group every target by the language(s) it contributes, so each linter
-    # runs once per call across all of that language's targets.
     lang_targets: dict[str, list[str]] = {}
     for target in targets:
         target_path = Path(target)
@@ -250,13 +227,11 @@ def run_lint(paths: list[str] | None, project_root: str) -> LintReport:
         elif target_path.is_file():
             lang = EXTENSION_LANGUAGE.get(target_path.suffix.lower())
             if lang is None:
-                continue  # unsupported extension -- not a lint failure
+                continue
             rel = _relpath(str(target_path), project_root_path)
             lang_targets.setdefault(lang, [])
             if rel not in lang_targets[lang]:
                 lang_targets[lang].append(rel)
-        # nonexistent targets are silently skipped; the caller (the `lint`
-        # tool) is responsible for existence validation and user-facing errors
 
     issues: list[LintIssue] = []
     unavailable: dict[str, str] = {}
@@ -264,7 +239,7 @@ def run_lint(paths: list[str] | None, project_root: str) -> LintReport:
     for lang, rel_targets in lang_targets.items():
         entry = linters_cfg.get(lang)
         if entry is None:
-            continue  # no linter configured for this language at all
+            continue
 
         command = entry.get('command')
         if not command:
@@ -277,28 +252,100 @@ def run_lint(paths: list[str] | None, project_root: str) -> LintReport:
             unavailable[lang] = f"'{binary}' not found on PATH"
             continue
 
-        cmd_tokens = list(command) + rel_targets
-        cmd_str = ' '.join(shlex.quote(tok) for tok in cmd_tokens)
-
-        result = run_one_shot(cmd_str, str(project_root_path), timeout_seconds=_LINT_TIMEOUT_SECONDS)
-        if result.get('timed_out'):
-            unavailable[lang] = f"'{binary}' timed out after {_LINT_TIMEOUT_SECONDS}s"
-            continue
-
         parser = _PARSERS.get(lang)
         if parser is None:
             unavailable[lang] = f'no result parser for language {lang!r}'
             continue
 
-        try:
-            lang_issues = parser(str(result.get('stdout', '')), project_root_path)
-        except (ValueError, TypeError, KeyError):
-            stderr_text = str(result.get('stderr', '') or '')
-            first_line = next((ln for ln in stderr_text.splitlines() if ln.strip()), '')
-            reason = first_line or f"'{binary}' exited {result.get('exit_code')} with unparseable output"
+        runner = _RUNNERS.get(lang, _run_on_targets)
+        lang_issues, reason = runner(command, parser, rel_targets, project_root_path)
+        if reason:
             unavailable[lang] = reason
             continue
-
         issues.extend(lang_issues)
 
     return LintReport(issues=issues, unavailable=unavailable)
+
+
+def _run_on_targets(
+    command: list[str],
+    parser: Callable[[str, Path], list[LintIssue]],
+    rel_targets: list[str],
+    project_root: Path,
+) -> tuple[list[LintIssue], str]:
+    cmd_str = ' '.join(shlex.quote(tok) for tok in list(command) + rel_targets)
+    result = run_one_shot(cmd_str, str(project_root), timeout_seconds=_LINT_TIMEOUT_SECONDS)
+    if result.get('timed_out'):
+        return [], f"'{command[0]}' timed out after {_LINT_TIMEOUT_SECONDS}s"
+    try:
+        return parser(str(result.get('stdout', '')), project_root), ''
+    except (ValueError, TypeError, KeyError):
+        stderr_text = str(result.get('stderr', '') or '')
+        first_line = next((ln for ln in stderr_text.splitlines() if ln.strip()), '')
+        return [], first_line or f"'{command[0]}' exited {result.get('exit_code')} with unparseable output"
+
+
+def _manifest_dirs(target: Path, project_root: Path) -> list[Path]:
+    for directory in [target, *target.parents] if target.is_dir() else target.parents:
+        if (directory / 'Cargo.toml').is_file():
+            return [directory]
+        if directory == project_root:
+            break
+    found: list[Path] = []
+    if target.is_dir():
+        for root, dirs, files in os.walk(target):
+            if 'Cargo.toml' in files:
+                found.append(Path(root))
+                dirs[:] = []
+            else:
+                dirs[:] = [d for d in dirs if d not in _SKIP_DIRS and not d.startswith('.')]
+    return found
+
+
+def _run_per_workspace(
+    command: list[str],
+    parser: Callable[[str, Path], list[LintIssue]],
+    rel_targets: list[str],
+    project_root: Path,
+) -> tuple[list[LintIssue], str]:
+    workspaces: dict[Path, list[Path]] = {}
+    for rel in rel_targets:
+        target = (project_root / rel).resolve()
+        for manifest_dir in _manifest_dirs(target, project_root):
+            located = run_one_shot(
+                'cargo locate-project --workspace --message-format plain',
+                str(manifest_dir),
+                timeout_seconds=_LINT_TIMEOUT_SECONDS,
+            )
+            if located.get('exit_code') != 0:
+                return [], next(iter(str(located.get('stderr', '')).splitlines()), 'cargo locate-project failed')
+            workspace = Path(str(located.get('stdout', '')).strip()).parent
+            workspaces.setdefault(workspace, []).append(target)
+
+    issues: list[LintIssue] = []
+    cmd_str = ' '.join(shlex.quote(tok) for tok in command)
+    for workspace, targets in workspaces.items():
+        result = run_one_shot(cmd_str, str(workspace), timeout_seconds=_LINT_TIMEOUT_SECONDS)
+        if result.get('timed_out'):
+            return [], f"'{command[0]}' timed out after {_LINT_TIMEOUT_SECONDS}s in {workspace}"
+        try:
+            found = parser(str(result.get('stdout', '')), workspace)
+        except (ValueError, TypeError, KeyError):
+            found = None
+        if found is None or (result.get('exit_code') != 0 and not any(i.severity == 'error' for i in found)):
+            stderr_lines = str(result.get('stderr', '')).splitlines()
+            return [], next(
+                (ln for ln in stderr_lines if ln.startswith('error')),
+                f"'{command[0]}' exited {result.get('exit_code')} in {workspace} without reporting why",
+            )
+        for issue in found:
+            location = (workspace / issue.path).resolve()
+            if any(location == t or t in location.parents for t in targets):
+                issues.append(replace(issue, path=_relpath(str(location), project_root)))
+    return issues, ''
+
+
+_RUNNERS = {
+    'rust': _run_per_workspace,
+}
+WHOLE_WORKSPACE_LANGUAGES = frozenset(_RUNNERS)

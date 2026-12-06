@@ -31,10 +31,11 @@ def _lint_pre_snapshot(call: ToolCall, project_root: str):
         return None
 
     try:
-        from tools._lint import EXTENSION_LANGUAGE, run_lint
+        from tools._lint import EXTENSION_LANGUAGE, WHOLE_WORKSPACE_LANGUAGES, run_lint
         from pathlib import Path as _Path
 
-        if _Path(resolved_path).suffix.lower() not in EXTENSION_LANGUAGE:
+        language = EXTENSION_LANGUAGE.get(_Path(resolved_path).suffix.lower())
+        if language is None or language in WHOLE_WORKSPACE_LANGUAGES:
             return None
 
         report = run_lint([resolved_path], project_root)

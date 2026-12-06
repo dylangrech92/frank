@@ -97,6 +97,7 @@ class LSPManager:
                 name=language,
                 initialization_options=config_entry.get("initialization_options"),
                 wait_until_quiescent=bool(config_entry.get("wait_until_quiescent", False)),
+                settle_seconds=float(config_entry.get("settle_seconds", 0)),
             )
             client.initialize()
         except FileNotFoundError as exc:
@@ -269,10 +270,7 @@ class LSPManager:
                 return
 
             client = self.get_client(language, spawn=False)
-            client.notify(
-                "textDocument/didSave",
-                {"textDocument": {"uri": uri}},
-            )
+            client.save(uri)
 
     def _did_close(self, path: str) -> None:
         uri = path_to_uri(path)

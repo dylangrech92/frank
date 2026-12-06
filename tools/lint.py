@@ -1,5 +1,3 @@
-"""Lint tool: run configured linters over one file or the whole project."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -10,8 +8,6 @@ from tools._sandbox import resolve_in_root
 from tools.base import Tool
 from tools.result import ToolResult
 
-# Hard cap on rendered issue lines so a noisy project can never blow the
-# context budget; anything past this is summarized in a "+N more" tail line.
 _MAX_RENDERED_ISSUES = 150
 
 _SEVERITY_RANK = {'error': 0, 'warning': 1, 'info': 2, 'hint': 3}
@@ -22,24 +18,13 @@ def _sort_key(issue: LintIssue) -> tuple[int, str, int, int]:
 
 
 class Lint(Tool):
-    """Runs configured linters (ruff/eslint/phpstan by default) over a file or the project.
-
-    Results are normalized to one line per issue::
-
-        <path>:<line>:<col> <rule> <severity> <message>
-
-    sorted by severity (errors first), then path/line/col, and capped at a
-    fixed count with a ``+N more`` tail line so output can never blow the
-    context budget. When a configured language's linter binary is missing
-    (or its output can't be parsed), that language is reported separately
-    as unavailable rather than failing the whole call.
-    """
-
     name = 'lint'
     description = (
         'Run configured static-analysis linters over a single file or the whole '
         'project. Defaults: ruff for Python, eslint for JavaScript/TypeScript, '
-        'phpstan for PHP (see the `linters` config block). Returns normalized, '
+        'phpstan for PHP, cargo clippy for Rust (see the `linters` config block). '
+        'Clippy checks whole Cargo workspaces and reports the issues inside the '
+        'requested path, compiler errors included. Returns normalized, '
         'severity-sorted issue lines capped at a fixed count. A language whose '
         'linter binary is missing (or whose output could not be parsed) is '
         'reported separately instead of failing the call.'
@@ -60,19 +45,6 @@ class Lint(Tool):
     }
 
     def run(self, **kwargs: Any) -> ToolResult:
-        """Execute the lint tool.
-
-        Args:
-            **kwargs: Parsed from LLM function-call payload. Expects optional
-                ``path`` (str) -- a file or directory relative to the project
-                root; defaults to the whole project.
-
-        Returns:
-            A ``ToolResult`` with the normalized, severity-sorted issue lines
-            as its body on success (including an "unavailable" section when
-            some configured language could not be linted), or an error when
-            *path* escapes the project root or does not exist.
-        """
         root = Path.cwd()
         raw_path = kwargs.get('path') if isinstance(kwargs.get('path'), str) else ''
 
