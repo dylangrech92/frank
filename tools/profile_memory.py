@@ -1,15 +1,15 @@
-"""Profile-memory tool: per-allocation-site memory profiling for python, node, and php."""
-
 from __future__ import annotations
 
 import json
 import os
 import shlex
 import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from runtime.cargo_build import CargoBuildError
 from runtime.profiling import (
     fmt_bytes,
     fmt_seconds,
@@ -24,13 +24,12 @@ from runtime.profiling import (
     which_interpreter,
     write_python_bootstrap,
 )
+from runtime.profiling.rust import has_custom_allocator, parse_leaks, prepare_program
 from tools._sandbox import resolve_existing_file
 from tools._snapshot import publish_snapshot_diff, render_mutation_line, snapshot_tree
 from tools.base import Tool
 from tools.result import ToolResult
 
-# Extension chosen for the temp file written from a user-provided snippet so
-# the interpreter picks the right parser. Mirrors the pattern in verify_scratch.
 _SNIPPET_SUFFIXES: dict[str, str] = {
     'python': '.py',
     'node': '.js',
@@ -41,11 +40,6 @@ _SNIPPET_SUFFIXES: dict[str, str] = {
 def _render_python_memory(
     result_path: str, top: int,
 ) -> str | None:
-    """Render tracemalloc result JSON into a top-N table.
-
-    Returns a string containing the header, current/peak summary, and the
-    top-N table, or None on read/parse failure.
-    """
     try:
         with open(result_path, 'r', encoding='utf-8') as fh:
             data = json.load(fh)
@@ -61,7 +55,6 @@ def _render_python_memory(
     lines.append(f'Current: {fmt_bytes(current_bytes)}, Peak: {fmt_bytes(peak_bytes)}')
     lines.append('')
 
-    # Render top-N table.
     rows: list[tuple] = []
     for entry in top_entries:
         file_ = entry.get('file', '')
@@ -90,10 +83,6 @@ def _render_python_memory(
 def _render_node_memory(
     artifact_dir: str, top: int,
 ) -> str:
-    """Parse all *.heapprofile files in *artifact_dir* and render a top-N table.
-
-    Returns a string containing the top-N table and a note about sampling.
-    """
     import glob  # noqa: PLC0415 — stdlib, allowed here.
 
     files = sorted(glob.glob(os.path.join(artifact_dir, '*.heapprofile')))
@@ -117,7 +106,6 @@ def _render_node_memory(
                 merged.append(item)
                 seen.add(key)
             else:
-                # Sum self/total bytes for duplicate function names.
                 for existing in merged:
                     if (
                         existing['function'] == item['function']
@@ -156,12 +144,6 @@ def _render_node_memory(
 def _render_php_memory(
     artifact_dir: str, top: int,
 ) -> str:
-    """Parse the cachegrind output file in *artifact_dir* and render the
-    Memory event column as a top-N table.
-
-    Returns a string containing the top-N table, or empty string if no
-    cachegrind artifact is found.
-    """
     import glob  # noqa: PLC0415
 
     files = sorted(glob.glob(os.path.join(artifact_dir, 'cachegrind.out.*')))
@@ -171,7 +153,6 @@ def _render_php_memory(
     data = parse_cachegrind(files[0])
     events = data.get('events', [])
 
-    # Find the Memory event (case-insensitive prefix match).
     memory_event = None
     for event in events:
         if event.lower().startswith('memory'):
@@ -200,20 +181,131 @@ def _render_php_memory(
     return render_top_table(headers, rows, top, 'functions')
 
 
+def _render_leaks(report: dict, top: int) -> str:
+    lines = [f'Physical footprint at exit: {report["footprint"]} (peak {report["peak"]})']
+    if not report['leaks']:
+        lines.append('No leaks found.')
+        return '\n'.join(lines)
+    lines.append(f'Leaks: {report["leaks"]} allocations, {fmt_bytes(report["bytes"])}')
+    for group in report['groups'][:top]:
+        lines += ['', f'{group["count"]} leaked ({group["size"]}) — {group["kind"]}']
+        lines += [f'    {function}  {location}' for function, location in group['frames'][:8]]
+    if len(report['groups']) > top:
+        lines += ['', f'(top {top} of {len(report["groups"])} leak stacks)']
+    return '\n'.join(lines)
+
+
+def _profile_rust(
+    root: Path, target: str, snippet: str, args: list[str], top: int, timeout: int,
+) -> ToolResult:
+    leaks = shutil.which('leaks')
+    if leaks is None:
+        return ToolResult.err(
+            'Rust memory profiling needs the macOS leaks tool, which is not on PATH.',
+            code='profiler-unavailable',
+            hint='Use profile_command for peak RSS instead.',
+        )
+    if target:
+        try:
+            target = str(resolve_existing_file(root, target))
+        except ValueError as exc:
+            return ToolResult.err(
+                str(exc),
+                code='missing-target',
+                hint='Provide a target path that exists in the project.',
+            )
+    artifact_dir = make_artifact_dir()
+    try:
+        try:
+            program, cwd = prepare_program(root, target, snippet, artifact_dir)
+        except CargoBuildError as exc:
+            return ToolResult.err(
+                str(exc),
+                code='build-failed',
+                hint='Fix the build error, or pass the main file of a binary or test target.',
+            )
+        graph = os.path.join(artifact_dir, 'run.memgraph')
+        cmd = 'MallocStackLogging=1 ' + shlex.join(
+            [leaks, '--atExit', f'--outputGraph={graph}', '--', program, *args],
+        )
+        before = snapshot_tree(root)
+        result = run_measured(cmd, str(cwd), timeout_seconds=timeout)
+        after = snapshot_tree(root)
+        mutation_line = ''
+        if before is not None and after is not None:
+            created, deleted, changed = publish_snapshot_diff(before, after)
+            mutation_line = render_mutation_line(root, created, deleted, changed)
+        stdout = '\n'.join(
+            ln for ln in result.stdout.splitlines() if not ln.startswith('Output graph successfully written')
+        )
+        stderr = '\n'.join(ln for ln in result.stderr.splitlines() if not ln.startswith('leaks('))
+
+        if result.timed_out or not os.path.isfile(graph):
+            lines = [
+                f'Profiled program timed out after {timeout} seconds.' if result.timed_out else
+                f'leaks wrote no memory graph (exit code {result.exit_code}).',
+                f'--- stderr ---\n{tail_lines(stderr)}',
+            ]
+            if mutation_line:
+                lines.append(mutation_line)
+            return ToolResult.err(
+                '\n'.join(lines),
+                code='timeout' if result.timed_out else 'profile-artifact-missing',
+                hint='The program must exit on its own for leaks to inspect it.',
+            )
+
+        analysis = subprocess.run([leaks, graph], capture_output=True, text=True, timeout=300)
+        report = parse_leaks(analysis.stdout)
+        if report['leaks'] is None:
+            return ToolResult.err(
+                f'leaks could not read its memory graph:\n{tail_lines(analysis.stderr or analysis.stdout)}',
+                code='profile-result-missing',
+                hint='Run the program with profile_command to check it starts and exits cleanly.',
+            )
+        allocator = has_custom_allocator(program)
+        lines = [
+            'Language: rust',
+            f'Program: {program}',
+            f'Working directory: {cwd}',
+            f'Wall time: {fmt_seconds(result.wall_s)}',
+            '',
+        ]
+        if allocator:
+            lines += [
+                'This program sets its own #[global_allocator] (such as mimalloc or '
+                'jemalloc). leaks sees only memory allocated through the system '
+                'malloc, so the results below miss everything that allocator hands out.',
+                '',
+            ]
+        elif allocator is None:
+            lines += ['Could not read the program\'s symbols (nm) to check for a custom global allocator.', '']
+        lines += [
+            _render_leaks(report, top),
+            '',
+            'leaks lists memory still allocated but unreachable at exit, not '
+            'every allocation; the footprint includes malloc stack logging\'s '
+            'own pages.  leaks does not pass on the program\'s exit code, so '
+            'read stderr for a panic.',
+        ]
+        if mutation_line:
+            lines += ['', mutation_line]
+        lines += ['', format_streams(tail_lines(stdout), tail_lines(stderr))]
+        return ToolResult.ok('\n'.join(lines), timed_out=False)
+    finally:
+        shutil.rmtree(artifact_dir, ignore_errors=True)
+
+
 class ProfileMemory(Tool):
-    """Per-allocation-site memory profiling for python, node, and php.
-
-    Profiles a target script (or snippet) and renders a top-N table of memory
-    allocations.  Supports python (tracemalloc), node (V8 --heap-prof), and
-    php (Xdebug cachegrind with Memory event).
-    """
-
     name = 'profile_memory'
     description = (
         'Profiles a target script (or snippet) and renders a top-N table of '
         'memory allocations.  Supports python (tracemalloc), node (V8 '
-        '--heap-prof), and php (Xdebug cachegrind with Memory event).  A '
-        'NONZERO exit with an artifact present is still reported as success.'
+        '--heap-prof), php (Xdebug cachegrind with Memory event) and rust '
+        '(macOS leaks).  For rust it reports the memory still allocated but '
+        'unreachable when the program exits, grouped by the stack that '
+        'allocated it, plus the physical footprint; target and snippet work '
+        'as in profile_hotspots.  A NONZERO exit with an artifact present is '
+        'still reported as success.'
     )
     action = 'profile the memory usage'
     oversize_hint = 'lower top or focus on a specific allocation site'
@@ -222,7 +314,7 @@ class ProfileMemory(Tool):
         'properties': {
             'language': {
                 'type': 'string',
-                'enum': ['python', 'node', 'php'],
+                'enum': ['python', 'node', 'php', 'rust'],
                 'description': 'The language/runtime to profile.',
             },
             'target': {
@@ -271,21 +363,6 @@ class ProfileMemory(Tool):
     }
 
     def run(self, **kwargs: Any) -> ToolResult:
-        """Execute the profile-memory tool.
-
-        Args:
-            language: One of 'python', 'node', 'php' (required).
-            target: Project-relative path to a script (optional).
-            snippet: Source code to profile (optional).
-            args: Arguments forwarded to the profiled program (optional).
-            is_module: Python only: run target with -m (optional).
-            top: Number of top entries to show (optional, default 15).
-            timeout: Max seconds to wait (optional, default 120).
-
-        Returns:
-            A ``ToolResult`` with the top-N memory table, stdout/stderr tails,
-            and any file mutations the profiled program produced.
-        """
         language_raw = kwargs.get('language')
         language = language_raw if isinstance(language_raw, str) else ''
         target_raw = kwargs.get('target')
@@ -301,12 +378,11 @@ class ProfileMemory(Tool):
         timeout_raw = kwargs.get('timeout')
         timeout: int = timeout_raw if isinstance(timeout_raw, int) else 120
 
-        # --- Argument validation ---
-        if language not in ('python', 'node', 'php'):
+        if language not in ('python', 'node', 'php', 'rust'):
             return ToolResult.err(
-                f'language must be one of: python, node, php. Got {language!r}.',
+                f'language must be one of: python, node, php, rust. Got {language!r}.',
                 code='bad-arguments',
-                hint='Set language to one of: python, node, php.',
+                hint='Set language to one of: python, node, php, rust.',
             )
 
         if not target and not snippet:
@@ -353,7 +429,9 @@ class ProfileMemory(Tool):
 
         root = Path.cwd()
 
-        # --- Locate interpreter ---
+        if language == 'rust':
+            return _profile_rust(root, target, snippet, args, top, timeout)
+
         interpreter = which_interpreter(language)
         if interpreter is None:
             env_key = {
@@ -367,12 +445,11 @@ class ProfileMemory(Tool):
                 hint=f'Set the {env_key} environment variable to point to the interpreter.',
             )
 
-        # --- Resolve target or prepare snippet ---
         script_path: str | None = None
         tmp_file: str | None = None
 
         if target and is_module:
-            script_path = target  # module name passed verbatim; the interpreter resolves it from cwd
+            script_path = target
         elif target:
             try:
                 resolved = resolve_existing_file(root, target)
@@ -384,7 +461,6 @@ class ProfileMemory(Tool):
                 )
             script_path = str(resolved)
         else:
-            # Snippet path: write to a temp file outside the project tree.
             suffix = _SNIPPET_SUFFIXES.get(language, '')
             fd, tmp_path = tempfile.mkstemp(suffix=suffix, prefix='profile_memory_')
             try:
@@ -403,14 +479,11 @@ class ProfileMemory(Tool):
                     hint='The snippet content may be invalid.',
                 )
 
-        # --- Create artifacts directory ---
         artifact_dir = make_artifact_dir()
 
         try:
-            # --- Snapshot before ---
             before = snapshot_tree(root)
 
-            # --- Build command ---
             if language == 'python':
                 result_path = os.path.join(artifact_dir, 'memory_result.json')
                 config = {
@@ -430,7 +503,7 @@ class ProfileMemory(Tool):
                 ] + args)
                 artifact_pattern = os.path.join(artifact_dir, '*.heapprofile')
 
-            else:  # php
+            else:
                 xdebug_status = php_xdebug_status(interpreter)
                 if xdebug_status == 'missing':
                     return ToolResult.err(
@@ -450,17 +523,14 @@ class ProfileMemory(Tool):
                 cmd = shlex.join(php_args + args)
                 artifact_pattern = os.path.join(artifact_dir, 'cachegrind.out.*')
 
-            # --- Execute measured ---
             result = run_measured(cmd, str(root), timeout_seconds=timeout)
 
-            # --- Snapshot after ---
             after = snapshot_tree(root)
             mutation_line = ''
             if before is not None and after is not None:
                 created, deleted, changed = publish_snapshot_diff(before, after)
                 mutation_line = render_mutation_line(root, created, deleted, changed)
 
-            # --- Timeout path ---
             if result.timed_out:
                 stderr_tail = tail_lines(result.stderr)
                 lines = [
@@ -477,13 +547,8 @@ class ProfileMemory(Tool):
                     hint='Try a longer timeout or a smaller program.',
                 )
 
-            # --- Check for artifact ---
             import glob as _glob  # noqa: PLC0415
             if language == 'python':
-                # The python result file is handled by _render_python_memory,
-                # which returns None (-> profile-result-missing) for both an
-                # absent and an unparseable result. Skip the artifact-missing
-                # pre-check so python never reports 'profile-artifact-missing'.
                 has_artifact = True
             elif language == 'node':
                 has_artifact = bool(_glob.glob(artifact_pattern))
@@ -507,7 +572,6 @@ class ProfileMemory(Tool):
                     hint='Ensure the profiled program terminates normally so the profiler can write its output.',
                 )
 
-            # --- Render profile data ---
             lines: list[str] = []
             lines.append(f'Language: {language}')
             lines.append(f'Interpreter: {interpreter}')
@@ -535,7 +599,7 @@ class ProfileMemory(Tool):
                 table = _render_node_memory(artifact_dir, top)
                 lines.append(table)
 
-            else:  # php
+            else:
                 table = _render_php_memory(artifact_dir, top)
                 if not table:
                     stderr_tail = tail_lines(result.stderr)
@@ -558,14 +622,12 @@ class ProfileMemory(Tool):
                 lines.append('')
                 lines.append(mutation_line)
 
-            # --- Stdout/stderr tails ---
             stdout_tail = tail_lines(result.stdout)
             stderr_tail = tail_lines(result.stderr)
             streams = format_streams(stdout_tail, stderr_tail)
             lines.append('')
             lines.append(streams)
 
-            # --- Grounding line for nonzero exit ---
             if result.exit_code != 0:
                 lines.append('')
                 lines.append(
@@ -581,12 +643,10 @@ class ProfileMemory(Tool):
             )
 
         finally:
-            # Clean up artifacts directory.
             try:
                 shutil.rmtree(artifact_dir)
             except OSError:
                 pass
-            # Clean up temp file if we created one.
             if tmp_file is not None:
                 try:
                     os.unlink(tmp_file)

@@ -80,7 +80,7 @@ This exposes five tools over stdio MCP transport:
 
 **Browser prerequisite:** `verify` needs the Chromium build installed by `scripts/install_browsers.py` (see [Install dependencies](#1-install-dependencies)). Without it the first browser call fails loudly rather than silently reporting an unverifiable result.
 
-**Profiling prerequisites:** Python profiling is fully bundled. Node profiling needs Node.js >= 12 on `PATH`. PHP profiling needs PHP with Xdebug >= 3.1. A missing runtime produces an explicit `interpreter-unavailable` or `xdebug-unavailable` error rather than silently degrading. The interpreter path can be overridden with `CODING_AGENT_PY_BIN`, `CODING_AGENT_NODE_BIN`, or `CODING_AGENT_PHP_BIN` (see `.env.example`).
+**Profiling prerequisites:** Python profiling is fully bundled. Node profiling needs Node.js >= 12 on `PATH`. PHP profiling needs PHP with Xdebug >= 3.1. A missing runtime produces an explicit `interpreter-unavailable` or `xdebug-unavailable` error rather than silently degrading. The interpreter path can be overridden with `CODING_AGENT_PY_BIN`, `CODING_AGENT_NODE_BIN`, or `CODING_AGENT_PHP_BIN` (see `.env.example`). Rust profiling needs macOS and its built-in `sample` and `leaks` tools; Xcode is not required. `profile_hotspots` samples the program's stacks every millisecond, and `profile_memory` reports what it leaked at exit, grouped by the stack that allocated it. A Rust target is built with cargo in release mode with line tables, packed into a `.dSYM` so library code shows its file and line; a build failure is reported as `build-failed`.
 
 Register it in your orchestrator's MCP config. For example, in opencode (`~/.config/opencode/opencode.jsonc`):
 

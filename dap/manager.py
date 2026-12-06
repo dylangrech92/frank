@@ -1,14 +1,13 @@
 from __future__ import annotations
 
-import json
 import os
 import queue
 import re
 import subprocess
-from pathlib import Path
 from typing import Any
 
 from dap.client import DAPClient
+from runtime.cargo_build import CargoBuildError, build_executable
 
 
 _SIZE_SUMMARY = re.compile(r"^size=(\d+)$")
@@ -332,53 +331,10 @@ class DAPManager:
         }
 
     def _synthesize_rust(self, target: str) -> dict:
-        source = Path(self._root, target).resolve()
-        package_dir = next((d for d in source.parents if (d / "Cargo.toml").is_file()), None)
-        if package_dir is None:
-            raise DebugUnavailableError(f"{target} is not inside a Cargo package")
-
-        metadata = json.loads(_cargo(["metadata", "--no-deps", "--format-version", "1"], package_dir))
-        manifest = package_dir / "Cargo.toml"
-        package = next(p for p in metadata["packages"] if Path(p["manifest_path"]).resolve() == manifest)
-        targets = package["targets"]
-        chosen = next(
-            (t for t in targets if Path(t["src_path"]).resolve() == source and {"bin", "test"} & set(t["kind"])),
-            None,
-        )
-        if chosen is not None and "bin" in chosen["kind"]:
-            build, is_test = ["build", "--bin", chosen["name"]], False
-        elif chosen is not None:
-            build, is_test = ["test", "--no-run", "--test", chosen["name"]], True
-        else:
-            libraries = [t for t in targets if not {"bin", "test", "bench", "example", "custom-build"} & set(t["kind"])]
-            binaries = [t for t in targets if "bin" in t["kind"]]
-            if libraries:
-                chosen, build = libraries[0], ["test", "--no-run", "--lib"]
-            elif len(binaries) == 1:
-                chosen, build = binaries[0], ["test", "--no-run", "--bin", binaries[0]["name"]]
-            else:
-                raise DebugUnavailableError(
-                    f"cannot tell which binary's tests cover {target}; pass the binary's main file instead"
-                )
-            is_test = True
-
-        program = None
-        errors: list[str] = []
-        full_debug_info = ["--config", "profile.dev.debug=true", "--config", "profile.test.debug=true"]
-        for line in _cargo(build + full_debug_info + ["--message-format=json"], package_dir, check=False).splitlines():
-            message = json.loads(line) if line.startswith("{") else {}
-            if message.get("reason") == "compiler-message" and message["message"].get("level") == "error":
-                errors.append(message["message"].get("rendered") or message["message"].get("message", ""))
-            elif (
-                message.get("reason") == "compiler-artifact"
-                and message.get("executable")
-                and message["target"]["name"] == chosen["name"]
-                and message["profile"]["test"] == is_test
-            ):
-                program = message["executable"]
-        if program is None:
-            detail = errors[0] if errors else "no executable was produced"
-            raise DebugUnavailableError(f"cargo {' '.join(build)} failed: {detail}")
+        try:
+            program, package_dir = build_executable(self._root, target, release=False)
+        except CargoBuildError as exc:
+            raise DebugUnavailableError(str(exc)) from exc
 
         sysroot = subprocess.run(
             ["rustc", "--print", "sysroot"], cwd=package_dir, capture_output=True, text=True, check=True
@@ -536,16 +492,3 @@ class DAPManager:
             "thread_id": self._thread_id,
             "stack": self.stack(),
         }
-
-
-def _cargo(args: list[str], cwd: Path, check: bool = True) -> str:
-    try:
-        result = subprocess.run(["cargo", *args], cwd=cwd, capture_output=True, text=True, timeout=600)
-    except FileNotFoundError as exc:
-        raise DebugUnavailableError("cargo not found on PATH") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise DebugUnavailableError(f"cargo {' '.join(args)} timed out after 600s") from exc
-    if check and result.returncode != 0:
-        detail = next((ln for ln in result.stderr.splitlines() if ln.startswith("error")), result.stderr.strip())
-        raise DebugUnavailableError(f"cargo {' '.join(args)} failed: {detail}")
-    return result.stdout

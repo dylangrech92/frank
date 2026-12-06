@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from runtime.cargo_build import CargoBuildError
 from runtime.profiling import (
     fmt_seconds,
     format_streams,
@@ -20,6 +21,7 @@ from runtime.profiling import (
     tail_lines,
     which_interpreter,
 )
+from runtime.profiling.rust import parse_sample, prepare_program
 from tools._sandbox import resolve_existing_file
 from tools._snapshot import publish_snapshot_diff, render_mutation_line, snapshot_tree
 from tools.base import Tool
@@ -188,13 +190,121 @@ def _render_php_hotspots(
     return render_top_table(headers, rows, top, 'functions')
 
 
+def _profile_rust(
+    root: Path, target: str, snippet: str, args: list[str], top: int, timeout: int,
+) -> ToolResult:
+    sampler = shutil.which('sample')
+    if sampler is None:
+        return ToolResult.err(
+            'Rust hotspots need the macOS sample tool, which is not on PATH.',
+            code='profiler-unavailable',
+            hint='Use profile_command for whole-run wall/CPU numbers instead.',
+        )
+    if target:
+        try:
+            target = str(resolve_existing_file(root, target))
+        except ValueError as exc:
+            return ToolResult.err(
+                str(exc),
+                code='missing-target',
+                hint='Provide a target path that exists in the project.',
+            )
+    artifact_dir = make_artifact_dir()
+    try:
+        try:
+            program, cwd = prepare_program(root, target, snippet, artifact_dir)
+        except CargoBuildError as exc:
+            return ToolResult.err(
+                str(exc),
+                code='build-failed',
+                hint='Fix the build error, or pass the main file of a binary or test target.',
+            )
+        report = os.path.join(artifact_dir, 'sample.txt')
+        sampler_log = os.path.join(artifact_dir, 'sample.log')
+        stopped = os.path.join(artifact_dir, 'stopped')
+        cmd = (
+            f'{shlex.join([program, *args])} & pid=$!; '
+            f'{shlex.quote(sampler)} "$pid" {timeout} 1 -mayDie -file {shlex.quote(report)} >{shlex.quote(sampler_log)} 2>&1; '
+            f'if kill -0 "$pid" 2>/dev/null; then touch {shlex.quote(stopped)}; kill "$pid"; fi; '
+            'wait "$pid"'
+        )
+        before = snapshot_tree(root)
+        result = run_measured(cmd, str(cwd), timeout_seconds=timeout + 120)
+        after = snapshot_tree(root)
+        mutation_line = ''
+        if before is not None and after is not None:
+            created, deleted, changed = publish_snapshot_diff(before, after)
+            mutation_line = render_mutation_line(root, created, deleted, changed)
+
+        if result.timed_out or not os.path.isfile(report):
+            sampler_output = Path(sampler_log).read_text(errors='replace') if os.path.isfile(sampler_log) else ''
+            lines = [
+                'No sample report was written. '
+                + ('The sampler hung past its window.' if result.timed_out else
+                   f'Program exited with code {result.exit_code}.'),
+                f'--- sampler output ---\n{tail_lines(sampler_output)}',
+                f'--- stderr ---\n{tail_lines(result.stderr)}',
+            ]
+            if mutation_line:
+                lines.append(mutation_line)
+            return ToolResult.err(
+                '\n'.join(lines),
+                code='timeout' if result.timed_out else 'profile-artifact-missing',
+                hint='Profile a workload that runs for at least a second.',
+            )
+
+        total, ranked = parse_sample(report)
+        if not total:
+            return ToolResult.err(
+                f'The program exited (code {result.exit_code}) before the sampler took a sample.',
+                code='profile-artifact-missing',
+                hint='Profile a workload that runs for at least a second.',
+            )
+        rows = [
+            (
+                str(entry['self']),
+                f'{100 * entry["self"] / total:.1f}%' if total else '-',
+                str(entry['total']),
+                entry['function'],
+                entry['loc'] or f'(in {entry["image"]})',
+            )
+            for entry in ranked
+        ]
+        lines = [
+            'Language: rust',
+            f'Program: {program}',
+            f'Working directory: {cwd}',
+            f'Wall time (program and sampler): {fmt_seconds(result.wall_s)}',
+            f'Samples: {total}, one stack per thread every 1 ms; a blocked '
+            'thread counts in the function it waits in, and samples in '
+            '_dyld_start are mostly the sampler attaching.',
+            '',
+            render_top_table(['self', 'self %', 'total', 'function', 'location'], rows, top, 'functions'),
+        ]
+        if os.path.exists(stopped):
+            lines += ['', f'The program was still running after the {timeout}s sampling window, so it was stopped.']
+        if mutation_line:
+            lines += ['', mutation_line]
+        lines += ['', format_streams(tail_lines(result.stdout), tail_lines(result.stderr))]
+        if result.exit_code != 0:
+            lines += ['', f'(exit code {result.exit_code} — this program ran in working directory {cwd})']
+        return ToolResult.ok('\n'.join(lines), exit_code=result.exit_code, timed_out=False)
+    finally:
+        shutil.rmtree(artifact_dir, ignore_errors=True)
+
+
 class ProfileHotspots(Tool):
     name = 'profile_hotspots'
     description = (
         'Profiles a target script (or snippet) and renders a top-N table of '
         'hot functions with measured self/cumulative times.  Supports python '
-        '(cProfile), node (V8 --cpu-prof), and php (Xdebug cachegrind).  A '
-        'NONZERO exit with an artifact present is still reported as success.'
+        '(cProfile), node (V8 --cpu-prof), php (Xdebug cachegrind) and rust '
+        '(macOS sample).  For rust, target is a .rs file: a binary\'s main '
+        'file profiles that binary, an integration test file its test binary, '
+        'and any other file its crate\'s unit-test binary (pass a test name '
+        'in args to run just that test); it is built optimized with line '
+        'tables.  A rust snippet is a standalone std-only program.  A NONZERO '
+        'exit with an artifact present is still reported as success.'
     )
     action = 'profile the hotspots'
     oversize_hint = 'lower top or focus on a specific function'
@@ -203,7 +313,7 @@ class ProfileHotspots(Tool):
         'properties': {
             'language': {
                 'type': 'string',
-                'enum': ['python', 'node', 'php'],
+                'enum': ['python', 'node', 'php', 'rust'],
                 'description': 'The language/runtime to profile.',
             },
             'target': {
@@ -276,11 +386,11 @@ class ProfileHotspots(Tool):
         timeout_raw = kwargs.get('timeout')
         timeout: int = timeout_raw if isinstance(timeout_raw, int) else 120
 
-        if language not in ('python', 'node', 'php'):
+        if language not in ('python', 'node', 'php', 'rust'):
             return ToolResult.err(
-                f'language must be one of: python, node, php. Got {language!r}.',
+                f'language must be one of: python, node, php, rust. Got {language!r}.',
                 code='bad-arguments',
-                hint='Set language to one of: python, node, php.',
+                hint='Set language to one of: python, node, php, rust.',
             )
 
         if not target and not snippet:
@@ -326,6 +436,9 @@ class ProfileHotspots(Tool):
             )
 
         root = Path.cwd()
+
+        if language == 'rust':
+            return _profile_rust(root, target, snippet, args, top, timeout)
 
         interpreter = which_interpreter(language)
         if interpreter is None:
