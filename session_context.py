@@ -5,10 +5,12 @@ from typing import Any, Callable, Dict, List
 _PREVIOUS_AGENT = (
     "# Task\n{task}\n\n"
     "# Previous Agent\n"
-    "*Below is what the agent before you completed. Trust this state as is and do NOT "
-    "re-verify. Continue where the previous agent left off or provide a terse summary of "
-    "what and how the task was completed and problems / decisions you had to take along "
-    "the way if there is nothing left for you to do.*\n\n"
+    "*The agent before you did the work below on this same working tree, and nothing has "
+    "changed since. Treat everything under Done, Code facts and Verification as true now: "
+    "do not run git status or git diff, re-read the files it names, or re-run the checks it "
+    "lists. If Pending steps lists work, start with its first step. If it says None, reply "
+    "at once with no tool calls: a terse summary of what was done, how, and the problems "
+    "and decisions along the way.*\n\n"
     "{handover}"
 )
 

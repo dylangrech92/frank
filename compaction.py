@@ -100,7 +100,7 @@ What have you verified and how you verified them.
 Approaches and calls you tried, how and why they failed.
 
 ### Pending steps
-What are the steps you still need to perform to complete the task.
+Only the steps the task still requires. Write "None" if nothing is left. No optional follow-ups.
 
 Copy identifiers verbatim: paths, line numbers, symbol names, commands, error messages, values. Write terse first-person bullets, and include nothing you did not see in this turn. No prose or fluff is allowed, stick to the facts. Your grade is based on how well the next agent carries on the task without re-checking your work and how terse your output is."""
 
