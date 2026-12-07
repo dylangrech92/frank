@@ -66,6 +66,10 @@ def _first_syntax_error_only(diagnostics: list[dict]) -> list[dict]:
     return [min(syntax, key=_start)] if syntax else diagnostics
 
 
+def _file_counts(uri: str, diagnostics: list[dict]) -> Counter:
+    return Counter(key for key in (_issue_key(uri, diag) for diag in diagnostics) if key is not None)
+
+
 def is_deprecated(diagnostic: dict) -> bool:
     return _TAG_DEPRECATED in (diagnostic.get("tags") or [])
 
@@ -75,6 +79,7 @@ class DiagnosticsStore:
 
     def __init__(self) -> None:
         self._diags: dict[str, list] = {}
+        self._last_parsed: dict[str, list] = {}
         self._publish_counts: dict[str, int] = {}
         self.condition = threading.Condition()
 
@@ -84,12 +89,15 @@ class DiagnosticsStore:
 
         with self.condition:
             self._diags[uri] = diagnostics
+            if not any(_is_syntax_error(diag) for diag in diagnostics):
+                self._last_parsed[uri] = diagnostics
             self._publish_counts[uri] = self._publish_counts.get(uri, 0) + 1
             self.condition.notify_all()
 
     def purge(self, uri: str) -> None:
         with self.condition:
             self._diags.pop(uri, None)
+            self._last_parsed.pop(uri, None)
             self._publish_counts.pop(uri, None)
             self.condition.notify_all()
 
@@ -126,10 +134,7 @@ class DiagnosticsStore:
     def _issue_counts(self) -> Counter:
         counts: Counter = Counter()
         for uri, diags in self._diags.items():
-            for diag in diags:
-                key = _issue_key(uri, diag)
-                if key is not None:
-                    counts[key] += 1
+            counts += _file_counts(uri, diags) | _file_counts(uri, self._last_parsed.get(uri, []))
         return counts
 
     def snapshot_issues(self) -> Counter:
