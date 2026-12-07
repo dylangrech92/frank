@@ -83,212 +83,98 @@ def compute_cap(window: int, compaction_cfg: Dict[str, Any] | None = None) -> in
     return int(window - reserve)
 
 
-COMPACTION_SYSTEM_PROMPT = """You are handing off the current engineering task to the next agent. That agent will ONLY have this summary as the source of info regarding the conversation; anything not written here is forgotten. Condense everything necessary so work continues without missing a beat.
+HANDOVER_SYSTEM_PROMPT = """Write the hand-over for the next agent to continue this task. This will be the only context they will see so it's critical that you condense this content without loosing or making up facts.
 
-Input (when present):
-- "Previous summary of even earlier turns" — your last memory. Carry it forward; change only what the new turns change. If absent, you are the first to compact this session.
-- "Conversation since that summary" — the turns since then. Reference only; never reply to them or address the user.
+Use these sections in this order, under these exact headings; leave out any that would be empty:
 
-Produce one living document with these sections, each under its exact markdown heading and in this order:
+### Done
+What jobs are completed and how they where achieved.
 
-## Task
-The user's overall goal(s) and any explicit requirements or constraints.
+### Code facts
+What you have learnt about the code and what you modified. Quote the lines and file name verbatim.
 
-## State
-What has been accomplished so far and the current state of the work — only what is relevant to active work.
+### Verification
+What have you verified and how you verified them.
 
-## Files-touched
-Every file created, edited, or examined, as `path:start-end` with the symbol name, and a one-line note on what changed there or what was learned. Exact paths and line numbers, verbatim, so the next agent can go straight to the lines instead of re-reading the file.
+### Dead ends
+Approaches and calls you tried, how and why they failed.
 
-## Open
-Unresolved problems, TODOs, failing tests, or questions still outstanding.
+### Pending steps
+What are the steps you still need to perform to complete the task.
 
-## Decisions
-Key technical decisions taken and the reasoning behind them.
-
-## Last
-What was happening most recently and the immediate next step — in enough detail that work resumes seamlessly.
-
-Rules:
-- Include verbatim any identifier needed to continue: file paths, function/class names, error messages, shell commands, URLs, IDs, key values. Never paraphrase these.
-- Acknowledge failed attempts and dead ends in terse bullets so the next agent does not retry them.
-- Omit any section that is empty or describes fully-resolved, settled work — the next agent should see only what it needs to continue.
-- Never invent anything not present in the conversation.
-- Before outputting, draft the summary in your thinking space and collapse it to the tersest version that keeps every identifier and open thread.
-- Output ONLY the document."""
+Copy identifiers verbatim: paths, line numbers, symbol names, commands, error messages, values. Write terse first-person bullets, and include nothing you did not see in this turn. No prose or fluff is allowed, stick to the facts. Your grade is based on how well the next agent carries on the task without re-checking your work and how terse your output is."""
 
 
-def _render_messages_for_summary(messages):
-    lines = []
+def _text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(
+            str(part.get("text", "")) if part.get("type") == "text" else "[screenshot attached]"
+            for part in content
+            if isinstance(part, dict)
+        ).strip()
+    return "" if content is None else json.dumps(content)
+
+
+def _transcript(messages: List[Dict[str, Any]]) -> str:
+    blocks: List[str] = []
     for m in messages:
-        role = "harness" if m.get("steer") else m.get("role", "")
-        content = m.get("content", "")
-        if isinstance(content, list):
-            content = " ".join(
-                str(part.get("text", ""))
-                if part.get("type") == "text"
-                else "[screenshot attached]"
-                for part in content
-                if isinstance(part, dict)
-            ).strip()
-        elif not isinstance(content, str):
-            content = json.dumps(content)
-        calls = m.get("tool_calls") or []
-        if calls:
-            rendered_calls = ", ".join(
-                f"{fn.get('name', '')}({fn.get('arguments', '')})"
-                for fn in ((c.get("function") or {}) for c in calls if isinstance(c, dict))
-            )
-            content = (content + f"  [tool_calls: {rendered_calls}]").strip()
-        lines.append(f"{role}: {content}")
-    return "\n".join(lines)
-
-
-HANDOVER_PROMPT = (
-    "Write the hand-over you will resume this task from. After it, your context "
-    "keeps only the task, this hand-over and your newest round: every earlier tool "
-    "result is dropped. Anything you do not write down you will have to fetch "
-    "again, so write it so you never need to re-read a file or re-run a command to "
-    "recover what you already know. Do not call tools.\n"
-    "\n"
-    "Use these sections in this order, under these exact headings; leave out any "
-    "that would be empty:\n"
-    "\n"
-    "## Done\n"
-    "What is complete, and how it was verified (the command and its result).\n"
-    "\n"
-    "## Code facts\n"
-    "Each fact about the code that the rest of the task needs, with its pointer: "
-    "`path:start-end` and the symbol name. Quote verbatim the short excerpts you "
-    "would otherwise re-read: signatures, values, and the exact lines you still "
-    "have to edit.\n"
-    "\n"
-    "## Changes\n"
-    "Every file you created or edited: its path, the function or line range "
-    "changed, what changed, and whether its diagnostics are clean.\n"
-    "\n"
-    "## Commands\n"
-    "Commands whose outcome matters, with the exit code and the deciding output "
-    "line.\n"
-    "\n"
-    "## Dead ends\n"
-    "Approaches and calls that failed, and why, so you do not retry them.\n"
-    "\n"
-    "## Pending\n"
-    "What is left, in order, each step naming the files and line ranges it needs.\n"
-    "\n"
-    "Copy identifiers verbatim: paths, line numbers, symbol names, commands, error "
-    "messages, values. Write terse first-person bullets, and include nothing you "
-    "did not see in this turn."
-)
-
-_HANDOVER_FALLBACK = (
-    "My earlier work on this task was cut off to fit the context window and could "
-    "not be summarized. I must use my tools to pick up where I left off."
-)
+        role = m.get("role", "")
+        if role == "tool":
+            heading = f"#### result of {m.get('name', 'tool')}"
+        elif m.get("steer"):
+            heading = "#### harness"
+        else:
+            heading = f"#### {role}"
+        lines = [heading]
+        reasoning = (m.get("reasoning_content") or "").strip()
+        if reasoning:
+            lines.append(reasoning)
+        text = _text(m.get("content")).strip()
+        if text:
+            lines.append(text)
+        for call in m.get("tool_calls") or []:
+            fn = call.get("function") or {}
+            lines.append(f"→ {fn.get('name', '')}({fn.get('arguments', '')})")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
 def _telemetry(text: str) -> None:
     print(ui.telemetry(text), file=sys.stderr)
 
 
-def _summarize(client, session: "Session", system_prompt: str, material: str, what: str) -> str:
-    try:
-        response = client.chat(
-            [{"role": "system", "content": system_prompt}, {"role": "user", "content": material}],
-            None,
-        )
-    except Exception as exc:
-        _telemetry(f"compaction: {what} call failed ({type(exc).__name__}: {exc})")
-        return ""
-    session.record_llm_call(response.prompt_tokens, response.completion_tokens, 0)
-    text = (response.text or "").strip()
-    if not text:
-        _telemetry(f"compaction: {what} call returned no text")
-    return text
-
-
-def _hand_over_in_place(
-    session: "Session", client, newest: int, tool_schemas: List[Dict[str, Any]]
-) -> str:
-    context = session.assemble_context()
-    anchor = id(session._messages[newest])
-    cut = next((i for i, m in enumerate(context) if id(m) == anchor), None)
-    if cut is None:
-        _telemetry("compaction: newest round not in the assembled context; hand-over read separately")
-        return ""
-    try:
-        response = client.chat(
-            context[:cut] + [{"role": "user", "content": HANDOVER_PROMPT}], tool_schemas
-        )
-    except Exception as exc:
-        _telemetry(f"compaction: in-place hand-over failed ({type(exc).__name__}: {exc})")
-        return ""
-    session.record_llm_call(response.prompt_tokens, response.completion_tokens, 0)
-    text = (response.text or "").strip()
-    if not text:
-        _telemetry(
-            f"compaction: in-place hand-over returned no text "
-            f"({len(response.tool_calls)} tool call(s) ignored)"
-        )
-    return text
-
-
-def _hand_over(
-    session: "Session", client, task: int, tool_schemas: List[Dict[str, Any]] | None
-) -> bool:
+def fold(session: "Session", client) -> bool:
     messages = session._messages
-    newest = next(
-        (i for i in range(len(messages) - 1, task, -1) if messages[i].get("role") == "assistant"),
-        -1,
-    )
-    current = bool(session._handover) and session._handover_covers > task
-    start = session._handover_covers if current else task + 1
-    if newest <= start:
+    first = session_context.first_task_index(messages)
+    if first < 0:
+        return False
+    start = session._handover_covers if session._handover else first + 1
+    if len(messages) <= start:
+        _telemetry("compaction: nothing new to hand over")
         return False
 
-    text = _hand_over_in_place(session, client, newest, tool_schemas) if tool_schemas is not None else ""
-    how = "in place"
+    sections = ["# Task\n## The task you're working on\n" + _text(messages[first].get("content"))]
+    if session._handover:
+        sections.append("# Handover\n## What the previous agent before you did\n" + session._handover)
+    sections.append("# Transcript\n## What you did\n" + _transcript(messages[start:]))
+    request = [
+        {"role": "system", "content": HANDOVER_SYSTEM_PROMPT},
+        {"role": "user", "content": "\n\n".join(sections)},
+    ]
+    try:
+        response = client.chat(request, None)
+    except Exception as exc:
+        _telemetry(f"compaction: hand-over call failed ({type(exc).__name__}: {exc})")
+        return False
+    session.record_llm_call(response.prompt_tokens, response.completion_tokens, 0)
+    text = (response.text or "").strip()
     if not text:
-        parts = [_render_messages_for_summary([messages[task]])]
-        if current:
-            parts.append(f"your earlier hand-over: {session._handover}")
-        parts.append(_render_messages_for_summary(messages[start:newest]))
-        material = "\n".join(parts)
-        text = _summarize(client, session, HANDOVER_PROMPT, material, "hand-over") or _HANDOVER_FALLBACK
-        how = f"from {len(material)} chars"
-    session.set_handover(text, newest)
+        _telemetry("compaction: hand-over call returned no text")
+        return False
+    session.set_handover(text, len(messages))
     _telemetry(
-        f"compaction: handed over {newest - start} message(s) ({how}) as {len(text)} chars"
+        f"compaction: handed over {len(messages) - start} message(s) as {len(text)} chars"
     )
     return True
-
-
-def _summarize_earlier(session: "Session", client, task: int) -> bool:
-    covers = session._summary_covers
-    if task <= covers:
-        return False
-    material = _render_messages_for_summary(
-        session_context.collapse_turns(session._messages[covers:task])
-    )
-    prior = session._summary or ""
-    if not material.strip():
-        session.set_summary(prior or None, task)
-        return True
-    if prior:
-        material = (
-            "Previous summary of even earlier turns:\n" + prior
-            + "\n\nConversation since that summary:\n" + material
-        )
-    text = _summarize(client, session, COMPACTION_SYSTEM_PROMPT, material, "summary")
-    session.set_summary(text or prior or None, task)
-    return True
-
-
-def fold(session: "Session", client, tool_schemas: List[Dict[str, Any]] | None = None) -> bool:
-    task = session_context.task_index(session._messages)
-    if task < 0:
-        return False
-    handed_over = _hand_over(session, client, task, tool_schemas)
-    summarized = _summarize_earlier(session, client, task)
-    return handed_over or summarized

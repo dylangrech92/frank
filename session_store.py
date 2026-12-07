@@ -40,7 +40,7 @@ def _parse_frontmatter(text: str) -> tuple[Dict[str, str], str]:
 
 def _load_transcript(
     path: Path,
-) -> tuple[List[Dict[str, Any]], str | None, int, str | None, int, datetime]:
+) -> tuple[List[Dict[str, Any]], str | None, int, datetime]:
     text = path.read_text(encoding="utf-8")
     frontmatter, body_text = _parse_frontmatter(text)
 
@@ -51,14 +51,10 @@ def _load_transcript(
 
     if isinstance(body, list):
         messages: List[Dict[str, Any]] = body
-        summary: str | None = None
-        summary_covers = 0
         handover: str | None = None
         handover_covers = 0
     elif isinstance(body, dict) and isinstance(body.get("messages"), list):
         messages = body["messages"]
-        summary = body.get("summary")
-        summary_covers = body.get("summary_covers", 0)
         handover = body.get("handover")
         handover_covers = body.get("handover_covers", 0)
     else:
@@ -78,7 +74,7 @@ def _load_transcript(
     else:
         created_at = datetime.now(timezone.utc)
 
-    return messages, summary, summary_covers, handover, handover_covers, created_at
+    return messages, handover, handover_covers, created_at
 
 
 def list_sessions(project_root: str | Path) -> List[tuple[str, int | None]]:
@@ -114,8 +110,6 @@ def _write_transcript(
     model: str,
     created_at: datetime,
     messages: List[Dict[str, Any]],
-    summary: str | None,
-    summary_covers: int,
     handover: str | None,
     handover_covers: int,
 ) -> None:
@@ -129,9 +123,6 @@ def _write_transcript(
     ]
 
     body_obj: Dict[str, Any] = {"messages": messages}
-    if summary:
-        body_obj["summary"] = summary
-        body_obj["summary_covers"] = summary_covers
     if handover:
         body_obj["handover"] = handover
         body_obj["handover_covers"] = handover_covers

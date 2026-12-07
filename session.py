@@ -77,8 +77,6 @@ class Session:
         *,
         session_id: str | None = None,
         messages: List[Dict[str, Any]] | None = None,
-        summary: str | None = None,
-        summary_covers: int = 0,
         handover: str | None = None,
         handover_covers: int = 0,
         created_at: datetime | None = None,
@@ -109,8 +107,6 @@ class Session:
             self.transcript_path.suffix + ".lock"
         )
 
-        self._summary: str | None = summary
-        self._summary_covers: int = summary_covers
         self._handover: str | None = handover
         self._handover_covers: int = handover_covers
 
@@ -146,8 +142,7 @@ class Session:
             )
 
         (
-            messages, summary, summary_covers, handover, handover_covers,
-            created_at,
+            messages, handover, handover_covers, created_at,
         ) = _load_transcript(path)
 
         return cls(
@@ -156,8 +151,6 @@ class Session:
             system_prompt,
             session_id=session_id,
             messages=messages,
-            summary=summary,
-            summary_covers=summary_covers,
             handover=handover,
             handover_covers=handover_covers,
             created_at=created_at,
@@ -235,10 +228,6 @@ class Session:
         self._messages[-1]["content"] = existing + "\n" + extra_text
         self._persist()
 
-    def set_summary(self, summary_text: str | None, covers_count: int) -> None:
-        self._summary = summary_text
-        self._summary_covers = covers_count
-
     def set_handover(self, handover_text: str, covers_count: int) -> None:
         self._handover = handover_text
         self._handover_covers = covers_count
@@ -277,8 +266,6 @@ class Session:
             model=self.model,
             created_at=self.created_at,
             messages=self._transcript_messages(),
-            summary=self._summary,
-            summary_covers=self._summary_covers,
             handover=self._handover,
             handover_covers=self._handover_covers,
         )

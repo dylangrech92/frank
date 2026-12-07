@@ -74,8 +74,7 @@ def _fold(
     reason: str,
 ) -> bool:
     print(ui.telemetry(f"compaction: {reason}"), file=sys.stderr)
-    if not compaction.fold(session, client, tool_schemas):
-        print(ui.telemetry("compaction: nothing left to fold"), file=sys.stderr)
+    if not compaction.fold(session, client):
         return False
     state.compactions += 1
     session.last_prompt_tokens = None

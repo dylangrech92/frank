@@ -2,15 +2,25 @@ from __future__ import annotations
 
 from typing import Any, Callable, Dict, List
 
-_HANDOVER_FRAME = (
-    "You hit your context limit mid-task and are continuing the same task "
-    "— this is not a new conversation. Below is the hand-over you produced. "
-    "Trust it: do not re-verify or repeat completed work, and go straight to "
-    "the lines its pointers name instead of re-reading whole files; continue "
-    "from the pending list.\n\n"
+_PREVIOUS_AGENT = (
+    "# Task\n{task}\n\n"
+    "# Previous Agent\n"
+    "*Below is what the agent before you completed. Trust this state as is and do NOT "
+    "re-verify. Continue where the previous agent left off or provide a terse summary of "
+    "what and how the task was completed and problems / decisions you had to take along "
+    "the way if there is nothing left for you to do.*\n\n"
+    "{handover}"
 )
 
-_SUMMARY_FRAME = "Summary of the earlier conversation (older turns compacted to fit context):\n\n"
+
+def first_task_index(messages: List[Dict[str, Any]]) -> int:
+    return next(
+        (
+            i for i, m in enumerate(messages)
+            if m.get("role") == "user" and not m.get("steer") and not m.get("screenshot")
+        ),
+        -1,
+    )
 
 
 def task_index(messages: List[Dict[str, Any]]) -> int:
@@ -55,23 +65,17 @@ def assemble_context(
     providers: List[Callable[[Any], str]],
 ) -> List[Dict[str, Any]]:
     messages = session._messages
-    covers = session._summary_covers
     task = task_index(messages)
 
     result: List[Dict[str, Any]] = [_system_message(session, providers, task)]
-    if session._summary:
-        result.append({"role": "user", "content": _SUMMARY_FRAME + session._summary})
 
-    if task < covers:
-        view = collapse_turns(messages[covers:])
+    if session._handover:
+        first = messages[first_task_index(messages)].get("content")
+        fresh = _PREVIOUS_AGENT.format(task=first, handover=session._handover)
+        view = [{"role": "user", "content": fresh}] + messages[session._handover_covers:]
     else:
-        view = collapse_turns(messages[covers:task])
-        view.append(messages[task])
-        if session._handover and task < session._handover_covers:
-            view.append({"role": "user", "content": _HANDOVER_FRAME + session._handover})
-            view.extend(messages[session._handover_covers:])
-        else:
-            view.extend(messages[task + 1:])
+        view = collapse_turns(messages[:task])
+        view.extend(messages[task:])
 
     result.extend(_prune_images(session, view))
     return result
