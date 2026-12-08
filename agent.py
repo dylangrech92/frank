@@ -1,12 +1,9 @@
-import base64
 import json
 import sys
 import compaction
 import ui
-import vision
 
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from typing import Callable
 
 from llm import ChatResponse, LLMClient, ToolCall
@@ -22,7 +19,6 @@ from turn.llm_call import _run_llm_with_compaction
 from turn.outcome import (
     _blocked_loop_giveup,
     _finalize_answer,
-    _report_finalize,
     _text_loop_giveup,
 )
 from turn.rendering import _guard_oversize_result, render_tool_result
@@ -193,45 +189,6 @@ def _dispatch_sequential_call(
     return result, lint_suffix
 
 
-def _attach_screenshot(session: Session, image_path: str, call_id: str) -> None:
-    try:
-        data = Path(image_path).read_bytes()
-    except OSError as exc:
-        session.append_user(
-            f"[screenshot at {image_path} could not be read back and is NOT "
-            f"attached: {exc}. Do not describe its contents — capture it again "
-            f"or use a different signal.]"
-        )
-        return
-
-    data_uri = "data:image/png;base64," + base64.b64encode(data).decode("ascii")
-    label = f"Screenshot for tool call {call_id}"
-
-    vision_provider = vision.vision_client()
-    if vision_provider is None:
-        session.append_screenshot(image_path, data_uri, label=label)
-        return
-
-    description = vision.describe_image(session, vision_provider, data_uri, label)
-    if description is None:
-        session.append_user(
-            f"[screenshot at {image_path} was captured but is NOT attached and "
-            f"could NOT be described: the vision provider returned no usable "
-            f"description. Do not describe its contents — capture it again or "
-            f"use a different signal.]"
-        )
-        return
-
-    print(
-        ui.telemetry(
-            f"vision: {image_path} described in {len(description)} char(s); the "
-            f"image was not attached"
-        ),
-        file=sys.stderr,
-    )
-    session.append_screenshot_description(image_path, description)
-
-
 def _dispatch_round(
     session: Session,
     state: "_TurnState",
@@ -263,7 +220,6 @@ def _dispatch_round(
         state.blocked_streak = 0
 
     blocked_this_round = False
-    pending_images: list[tuple[str, str]] = []
     for i, call in enumerate(calls):
         if state.blocked_streak >= _BLOCKED_STREAK_CAP:
             remaining = calls[i:]
@@ -291,10 +247,6 @@ def _dispatch_round(
         if result.code == "loop-guard-blocked":
             blocked_this_round = True
 
-        if call.name == "report" and result.status == "success":
-            if state.terminal_report is None:
-                state.terminal_report = dict(call.arguments)
-
         if call.name in _VERIFICATION_TOOLS:
             _record_verification_run(state, call, result)
 
@@ -314,14 +266,7 @@ def _dispatch_round(
 
         session.append_tool_result(call.id, call.name, rendered)
 
-        image_path = result.meta.get("image_path") if result.status == "success" else None
-        if image_path:
-            pending_images.append((str(image_path), call.id))
-
     diagnostics_inject_summary(session, diag_baseline)
-
-    for image_path, call_id in pending_images:
-        _attach_screenshot(session, image_path, call_id)
 
     if blocked_this_round and 0 < state.blocked_streak < _BLOCKED_STREAK_CAP:
         session.append_steer(_BLOCKED_ROUND_STEER.format(n=_REPEAT_CALL_CAP))
@@ -342,7 +287,6 @@ def handle_user_message(
         "verification_runs": [],
         "verified": None,
         "answer": None,
-        "report": None,
         "usage": {"prompt_tokens": None, "completion_tokens": None, "llm_calls": 0},
     }
     session.turn_report = turn_report
@@ -396,10 +340,6 @@ def handle_user_message(
             continue
 
         _dispatch_round(session, state, response, on_delta)
-
-        if state.terminal_report is not None:
-            answer = _report_finalize(session, state, on_delta)
-            break
 
         if state.blocked_streak >= _BLOCKED_STREAK_CAP:
             answer = _blocked_loop_giveup(session, state, on_delta)

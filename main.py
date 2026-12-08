@@ -4,7 +4,6 @@ import os
 import sys
 import threading
 import time
-from pathlib import Path
 
 import modes
 import ui
@@ -89,36 +88,6 @@ DEBUG_MANAGER: DAPManager | None = None
 SESSION: Session | None = None
 
 
-def _browser_start_run(cfg: Config, project_root: str) -> None:
-    if current_mode() != "verify":
-        return
-
-    from runtime import browser
-
-    browser.configure(cfg.browser)
-    run_dir = Path(project_root) / ".coding_agent" / "runs" / SESSION.session_id  # type: ignore[union-attr]
-    run_dir.mkdir(parents=True, exist_ok=True)
-    browser.get_session().run_dir = run_dir
-
-
-def _browser_finish_run(session: Session) -> None:
-    if current_mode() != "verify":
-        return
-
-    from runtime import browser
-
-    bs = browser.get_session()
-    bs.shutdown()
-
-    report = getattr(session, "turn_report", None)
-    if report is None:
-        return
-    run_dir = bs.run_dir
-    trace = run_dir / "trace.zip" if run_dir is not None else None
-    report["artifacts_dir"] = str(run_dir) if run_dir is not None else None
-    report["trace"] = str(trace) if trace is not None and trace.exists() else None
-
-
 def _build_envelope(
     session: Session, status: str, error: str | None, duration_s: float
 ) -> dict:
@@ -132,9 +101,6 @@ def _build_envelope(
         "verified": report.get("verified", False),
         "files_changed": report.get("files_changed", []),
         "verification_runs": report.get("verification_runs", []),
-        "report": report.get("report"),
-        "artifacts_dir": report.get("artifacts_dir"),
-        "trace": report.get("trace"),
         "usage": {
             "prompt_tokens": usage.get("prompt_tokens"),
             "completion_tokens": usage.get("completion_tokens"),
@@ -290,8 +256,6 @@ def main() -> None:
         global DEBUG_MANAGER
         DEBUG_MANAGER = DAPManager(cfg.debug_adapters, project_root)
 
-        _browser_start_run(cfg, project_root)
-
         if args.prompt is not None:
             task = sys.stdin.read() if args.prompt == "-" else args.prompt
             task = task.strip()
@@ -314,7 +278,6 @@ def main() -> None:
                         task, session, client, args.verbose, cfg.compaction,
                         on_delta=_stderr_delta,
                     )
-                    _browser_finish_run(session)
                     if args.json:
                         duration_s = time.monotonic() - start_t
                         print(
@@ -326,7 +289,6 @@ def main() -> None:
                 except Exception as exc:
                     duration_s = time.monotonic() - start_t
                     error_msg = f"{type(exc).__name__}: {exc}"
-                    _browser_finish_run(session)
                     if args.json:
                         print(json.dumps(
                             _build_envelope(session, "error", error_msg, duration_s)
@@ -390,7 +352,6 @@ def main() -> None:
         if DEBUG_MANAGER is not None and DEBUG_MANAGER.active:
             DEBUG_MANAGER.stop()
 
-        _browser_finish_run(session)
     finally:
         session.close()
 

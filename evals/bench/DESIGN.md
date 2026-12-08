@@ -420,8 +420,6 @@ inspection.
 - Not a harness-vs-other-agent comparison (a prior cross-agent benchmark
   design existed; this suite is longitudinal: same tasks, evolving harness).
 - Not a commit gate; `evals/run.py` keeps that job.
-- No browser/`verify`-mode tasks — the five verticals don't need a running
-  web system, and self-containment forbids one.
 - No multi-language fixtures in v1 (Python-only keeps fixtures
   dependency-free); the fixture format doesn't preclude adding JS later.
 - No LLM-judge scoring in v1.

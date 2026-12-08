@@ -7,17 +7,8 @@ from turn.state import _TurnState
 
 _VERIFICATION_TOOLS = frozenset({"run_command", "run_tests"})
 _PROFILING_TOOLS = frozenset({"profile_command", "profile_hotspots", "profile_memory", "trace_execution"})
-_BROWSER_OBSERVE_TOOLS = frozenset({
-    "report",
-    "snapshot",
-    "console_logs",
-    "network_requests",
-    "screenshot",
-    "scroll",
-    "wait_for",
-})
 _REPEAT_CALL_CAP = 3
-_REPEAT_CAP_EXEMPT = _VERIFICATION_TOOLS | _PROFILING_TOOLS | _BROWSER_OBSERVE_TOOLS
+_REPEAT_CAP_EXEMPT = _VERIFICATION_TOOLS | _PROFILING_TOOLS
 
 
 def _verification_run_passed(name: str, result: ToolResult) -> bool:

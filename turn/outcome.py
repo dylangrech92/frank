@@ -161,59 +161,6 @@ def _text_loop_giveup(
     )
 
 
-def _render_report_answer(payload: dict) -> str:
-    verdict = payload.get("verdict", "inconclusive")
-    plan = payload.get("plan") or []
-    assertions = payload.get("assertions") or []
-    observations = (payload.get("observations") or "").strip()
-
-    lines = [f"VERDICT: {verdict}"]
-
-    if plan:
-        lines.append("")
-        lines.append("Plan:")
-        lines.extend(f"  {i}. {step}" for i, step in enumerate(plan, 1))
-
-    if assertions:
-        lines.append("")
-        lines.append("Assertions:")
-        for i, item in enumerate(assertions, 1):
-            lines.append(f"  {i}. [{item.get('verdict')}] {item.get('assertion')}")
-            evidence = item.get("evidence") or {}
-            detail = (evidence.get("detail") or "").strip()
-            if detail:
-                lines.append(f"     evidence ({evidence.get('kind')}): {detail}")
-            artifact = evidence.get("artifact")
-            if artifact:
-                lines.append(f"     artifact: {artifact}")
-
-    if observations:
-        lines.append("")
-        lines.append("Observations:")
-        lines.append(f"  {observations}")
-
-    return "\n".join(lines)
-
-
-def _report_finalize(
-    session: Session, state: "_TurnState", on_delta: Callable[[str], None] | None
-) -> str:
-    payload = state.terminal_report or {}
-    msg = _render_report_answer(payload)
-    session.append_assistant(msg)
-    state.turn_report["answer"] = msg
-    state.turn_report["report"] = {
-        "verdict": payload.get("verdict"),
-        "plan": payload.get("plan") or [],
-        "assertions": payload.get("assertions") or [],
-        "observations": payload.get("observations") or "",
-    }
-    _stamp_turn_outcome(state)
-    if on_delta is not None:
-        on_delta(msg + "\n")
-    return msg
-
-
 def _finalize_answer(
     session: Session,
     state: "_TurnState",

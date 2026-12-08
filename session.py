@@ -22,45 +22,6 @@ STEER_PREFIX = (
     "this as a user request] "
 )
 
-MAX_IMAGES = 1
-
-_PRUNED_IMAGE = "[screenshot pruned — saved at {path}]"
-
-
-class _ImageRef:
-    """Where one screenshot lives: its index in ``_messages`` and its file path."""
-
-    __slots__ = ("index", "path")
-
-    def __init__(self, index: int, path: str) -> None:
-        self.index = index
-        self.path = path
-
-
-def _collapse_persisted_images(messages: List[Dict[str, Any]]) -> None:
-    for entry in messages:
-        content = entry.get("content")
-        if not isinstance(content, list):
-            continue
-        if not any(
-            isinstance(part, dict) and part.get("type") == "image_ref" for part in content
-        ):
-            continue
-        texts = [
-            part.get("text", "")
-            for part in content
-            if isinstance(part, dict) and part.get("type") == "text"
-        ]
-        paths = [
-            part.get("path", "")
-            for part in content
-            if isinstance(part, dict) and part.get("type") == "image_ref"
-        ]
-        label = " ".join(t for t in texts if t)
-        placeholder = " ".join(_PRUNED_IMAGE.format(path=p) for p in paths)
-        entry["content"] = f"{label} {placeholder}".strip() if label else placeholder
-
-
 _current: "Session | None" = None
 
 
@@ -85,9 +46,6 @@ class Session:
         self.model = model
         self.system_prompt = system_prompt
         self._messages: List[Dict[str, Any]] = list(messages) if messages is not None else []
-        self._image_refs: List[_ImageRef] = []
-        if messages is not None:
-            _collapse_persisted_images(self._messages)
 
         if session_id is not None:
             self.session_id = session_id
@@ -164,29 +122,6 @@ class Session:
         self._messages.append({"role": "user", "content": STEER_PREFIX + text, "steer": True})
         self._persist()
 
-    def append_screenshot(self, image_path: str, data_uri: str, label: str) -> None:
-        self._messages.append({
-            "role": "user",
-            "content": [
-                {"type": "text", "text": label},
-                {"type": "image_url", "image_url": {"url": data_uri}},
-            ],
-            "screenshot": True,
-        })
-        self._image_refs.append(_ImageRef(index=len(self._messages) - 1, path=image_path))
-        self._persist()
-
-    def append_screenshot_description(self, image_path: str, description: str) -> None:
-        self._messages.append({
-            "role": "user",
-            "content": (
-                f"[screenshot saved at {image_path} — description from the vision "
-                f"model; the image itself is not attached]\n{description}"
-            ),
-            "screenshot": True,
-        })
-        self._persist()
-
     def append_assistant(
         self,
         text: str,
@@ -235,29 +170,6 @@ class Session:
     def assemble_context(self) -> List[Dict[str, str]]:
         return session_context.assemble_context(self, CONTEXT_PROVIDERS)
 
-    def _transcript_messages(self) -> List[Dict[str, Any]]:
-        if not self._image_refs:
-            return self._messages
-
-        paths_by_index = {ref.index: ref.path for ref in self._image_refs}
-        out: List[Dict[str, Any]] = []
-        for index, entry in enumerate(self._messages):
-            path = paths_by_index.get(index)
-            content = entry.get("content")
-            if path is None or not isinstance(content, list):
-                out.append(entry)
-                continue
-            out.append({
-                **entry,
-                "content": [
-                    {"type": "image_ref", "path": path}
-                    if isinstance(part, dict) and part.get("type") == "image_url"
-                    else part
-                    for part in content
-                ],
-            })
-        return out
-
     def _persist(self) -> None:
         _write_transcript(
             self.transcript_path,
@@ -265,7 +177,7 @@ class Session:
             project_root=self.project_root,
             model=self.model,
             created_at=self.created_at,
-            messages=self._transcript_messages(),
+            messages=self._messages,
             handover=self._handover,
             handover_covers=self._handover_covers,
         )

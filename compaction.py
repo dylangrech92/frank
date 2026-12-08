@@ -9,9 +9,6 @@ import ui
 from session import Session  # noqa: E402
 
 
-_IMAGE_PART_TOKENS = 2000
-
-
 def _flatten_content(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -22,8 +19,6 @@ def _flatten_content(content: Any) -> str:
     for part in content:
         if not isinstance(part, dict):
             out.append(json.dumps(part))
-        elif part.get("type") == "image_url":
-            out.append("[screenshot attached]" + ("x" * (_IMAGE_PART_TOKENS * 4)))
         elif part.get("type") == "text":
             out.append(str(part.get("text", "")))
         else:
@@ -110,9 +105,9 @@ def _text(content: Any) -> str:
         return content
     if isinstance(content, list):
         return " ".join(
-            str(part.get("text", "")) if part.get("type") == "text" else "[screenshot attached]"
+            str(part.get("text", ""))
             for part in content
-            if isinstance(part, dict)
+            if isinstance(part, dict) and part.get("type") == "text"
         ).strip()
     return "" if content is None else json.dumps(content)
 

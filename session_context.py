@@ -19,7 +19,7 @@ def first_task_index(messages: List[Dict[str, Any]]) -> int:
     return next(
         (
             i for i, m in enumerate(messages)
-            if m.get("role") == "user" and not m.get("steer") and not m.get("screenshot")
+            if m.get("role") == "user" and not m.get("steer")
         ),
         -1,
     )
@@ -28,7 +28,7 @@ def first_task_index(messages: List[Dict[str, Any]]) -> int:
 def task_index(messages: List[Dict[str, Any]]) -> int:
     for i in range(len(messages) - 1, -1, -1):
         m = messages[i]
-        if m.get("role") == "user" and not m.get("steer") and not m.get("screenshot"):
+        if m.get("role") == "user" and not m.get("steer"):
             return i
     return -1
 
@@ -79,30 +79,5 @@ def assemble_context(
         view = collapse_turns(messages[:task])
         view.extend(messages[task:])
 
-    result.extend(_prune_images(session, view))
+    result.extend(view)
     return result
-
-
-def _prune_images(session: Any, messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    refs = getattr(session, "_image_refs", None)
-    if not refs:
-        return messages
-
-    from session import MAX_IMAGES, _PRUNED_IMAGE
-
-    path_by_id = {id(session._messages[ref.index]): ref.path for ref in refs}
-    present = [m for m in messages if id(m) in path_by_id]
-    keep = {id(m) for m in present[-MAX_IMAGES:]} if MAX_IMAGES > 0 else set()
-
-    out: List[Dict[str, Any]] = []
-    for m in messages:
-        key = id(m)
-        if key not in path_by_id or key in keep:
-            out.append(m)
-            continue
-        out.append({
-            "role": m.get("role", "user"),
-            "content": _PRUNED_IMAGE.format(path=path_by_id[key]),
-            "screenshot": True,
-        })
-    return out

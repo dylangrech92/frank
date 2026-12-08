@@ -119,21 +119,6 @@ def _format_qa_result(envelope: dict) -> str:
     }, indent=2)
 
 
-def _format_verify_result(envelope: dict) -> str:
-    report = envelope.get("report") or {}
-    return json.dumps({
-        "status": envelope.get("status"),
-        "error": envelope.get("error"),
-        "verdict": report.get("verdict"),
-        "plan": report.get("plan", []),
-        "assertions": report.get("assertions", []),
-        "observations": report.get("observations", ""),
-        "artifacts_dir": envelope.get("artifacts_dir"),
-        "trace": envelope.get("trace"),
-        "answer": envelope.get("answer"),
-    }, indent=2)
-
-
 def _format_perf_result(envelope: dict) -> str:
     return json.dumps({
         "status": envelope.get("status"),
@@ -180,8 +165,7 @@ test results and findings.
 Can run test suites, execute commands, run verification snippets, and debug
 failures with breakpoints and stepping (DAP).
 
-Does NOT modify code — use the 'code' tool for changes.  Does NOT drive a
-browser — use the 'verify' tool to check a running system end to end.
+Does NOT modify code — use the 'code' tool for changes.
 
 Use for: running tests, reproducing bugs, debugging failures, verifying
 changes made by the code tool.
@@ -207,33 +191,6 @@ Args:
     prompt: Natural-language profiling direction, e.g. "Profile
         scripts/import.py and find why it is slow".
     working_dir: Absolute path to the target project root."""
-
-VERIFY_DESCRIPTION = """Drive a real browser (Playwright) to verify that a RUNNING system behaves
-as described.  Returns JSON with an evidence-backed verdict ('pass', 'fail',
-or 'inconclusive'), the plan it checked, a per-assertion breakdown with the
-evidence behind each one, and the run's artifact paths (screenshots plus a
-Playwright trace.zip).
-
-Every 'pass' or 'fail' assertion must cite evidence captured during the run —
-an ARIA snapshot, a console message, a network status, an HTTP response, a
-screenshot, or the page URL.  A claim it could not reach or observe comes
-back 'inconclusive', never 'fail'.
-
-Does NOT modify code and does NOT run unit tests — use 'code' for changes and
-'qa' for the test suite.
-
-Use for: confirming a deployed change actually works, checking a user flow
-end to end, catching console/network errors on a real page, verifying visual
-or rendered state that a unit test cannot see.
-
-Args:
-    prompt: The verification brief — what changed, the URL and how to reach
-        it, and what must not regress.  e.g. "At http://localhost:3000,
-        verify the login form rejects a wrong password with a visible error
-        and logs no console errors".
-    working_dir: Absolute path to the target project root (run artifacts are
-        written under its .coding_agent/runs/ directory)."""
-
 
 @app.tool(description=RESEARCH_DESCRIPTION)
 async def research(prompt: str, working_dir: str, ctx: Context) -> str:
@@ -276,16 +233,6 @@ async def performance_debug(prompt: str, working_dir: str, ctx: Context) -> str:
         return json.dumps({"status": "error", "error": str(exc)}, indent=2)
 
     return _format_perf_result(envelope)
-
-
-@app.tool(description=VERIFY_DESCRIPTION)
-async def verify(prompt: str, working_dir: str, ctx: Context) -> str:
-    try:
-        envelope = await _run_agent("verify", prompt, working_dir, ctx=ctx)
-    except RuntimeError as exc:
-        return json.dumps({"status": "error", "error": str(exc)}, indent=2)
-
-    return _format_verify_result(envelope)
 
 
 if __name__ == "__main__":

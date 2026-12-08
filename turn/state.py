@@ -23,4 +23,3 @@ class _TurnState:
     mutated_paths: set[str] = field(default_factory=set)
     mutation_events: int = 0
     blocked_streak: int = 0
-    terminal_report: dict | None = None

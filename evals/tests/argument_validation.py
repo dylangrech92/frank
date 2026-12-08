@@ -205,35 +205,6 @@ def check_unknown_reported_once() -> list[str]:
     return failures
 
 
-def check_dispatch_on_report() -> list[str]:
-    from tools import registry
-
-    failures: list[str] = []
-    registry.activate_mode('verify')
-
-    result = registry.dispatch(
-        'report',
-        {'verdict': 'fail', 'plan': 'I planned to check the reset page', 'assertions': []},
-    )
-
-    if result.status != 'error':
-        failures.append(f"expected an error, got {result.status!r}")
-        return failures
-    if result.code != 'bad-arguments':
-        failures.append(f"expected code='bad-arguments', got {result.code!r}")
-
-    body = result.body if isinstance(result.body, str) else str(result.body)
-    if "'observations'" not in body:
-        failures.append(f"the missing 'observations' key is not named: {body!r}")
-    if "must be array" not in body:
-        failures.append(
-            f"the wrong-typed 'plan' is not named alongside the missing key — this is the "
-            f"one-problem-per-round-trip behaviour that cost four calls live: {body!r}"
-        )
-
-    return failures
-
-
 CHECKS = (
     ('missing-name-type-pairing', check_missing_name_type_pairing),
     ('all-classes-reported', check_all_classes_reported),
@@ -241,7 +212,6 @@ CHECKS = (
     ('valid-passes', check_valid_passes),
     ('bool-is-not-a-number', check_bool_is_not_a_number),
     ('unknown-reported-once', check_unknown_reported_once),
-    ('dispatch-on-report', check_dispatch_on_report),
 )
 
 

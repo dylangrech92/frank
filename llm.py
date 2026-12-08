@@ -26,7 +26,7 @@ _IDLE_CEILING_SECONDS = 1800.0
 
 _GENERATION_NOTICE_SECONDS = 60.0
 
-_NON_WIRE_MESSAGE_KEYS = frozenset({"steer", "screenshot"})
+_NON_WIRE_MESSAGE_KEYS = frozenset({"steer"})
 
 
 def to_wire_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:

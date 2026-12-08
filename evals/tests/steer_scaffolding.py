@@ -138,7 +138,7 @@ def _sent(messages: list[dict]) -> list[dict]:
 
     session = SimpleNamespace(
         system_prompt="sys",
-        _handover=None, _handover_covers=0, _messages=messages, _image_refs=[],
+        _handover=None, _handover_covers=0, _messages=messages,
     )
     return assemble_context(session, [])[1:]
 
